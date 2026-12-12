@@ -8,6 +8,7 @@
 # 用法：
 #   bash start.sh          # 后台启动（幂等）
 #   bash start.sh stop     # 停止
+#   bash start.sh restart  # 重启
 #   bash start.sh status   # 状态
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -16,25 +17,45 @@ PORT=$(grep -oE '"port"[[:space:]]*:[[:space:]]*[0-9]+' "$DIR/config.json" 2>/de
 PORT="${PORT:-8787}"
 LOG="$DIR/server.log"
 # 实际监听地址（用于提示文案，避免永远显示 127.0.0.1 与实际不符）
-HOSTSHOW=$(node -e 'const fs=require("fs");try{const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(c.host||"127.0.0.1"))}catch{process.stdout.write("127.0.0.1")}' "$DIR/config.json" 2>/dev/null)
+HOSTSHOW=$(node -e 'const fs=require("fs");try{const c=JSON.parse(fs.readFileSync(process.argv[1],"utf8").replace(/^\uFEFF/,""));process.stdout.write(String(c.host||"127.0.0.1"))}catch{process.stdout.write("127.0.0.1")}' "$DIR/config.json" 2>/dev/null)
 HOSTSHOW="${HOSTSHOW:-127.0.0.1}"
+PROBE_HOST="$HOSTSHOW"
+if [ "$PROBE_HOST" = "0.0.0.0" ] || [ "$PROBE_HOST" = "::" ]; then
+  PROBE_HOST="127.0.0.1"
+fi
 
-alive() { curl -s -m 3 -o /dev/null "http://127.0.0.1:$PORT/health" 2>/dev/null; }
+alive() { curl -s -m 3 -o /dev/null "http://$PROBE_HOST:$PORT/health" 2>/dev/null; }
+
+stop_proc() {
+  if [ -f "$PIDF" ]; then
+    P=$(cat "$PIDF")
+    if [ -n "$P" ]; then
+      CMDLINE=$(ps -p "$P" -o args= 2>/dev/null || tr '\0' ' ' < "/proc/$P/cmdline" 2>/dev/null || true)
+      if [ -n "$CMDLINE" ] && ! printf '%s' "$CMDLINE" | grep -q "server\.mjs"; then
+        echo "跳过 pid $P（命令行不是 server.mjs，防止误杀）"
+      else
+        kill "$P" 2>/dev/null && echo "已停止 pid $P" || echo "pid $P 已不在"
+      fi
+    fi
+    rm -f "$PIDF"
+  else
+    echo "没有 pid 文件"
+  fi
+}
 
 case "$1" in
   stop)
-    if [ -f "$PIDF" ]; then
-      P=$(cat "$PIDF")
-      kill "$P" 2>/dev/null && echo "已停止 pid $P" || echo "pid $P 已不在"
-      rm -f "$PIDF"
-    else
-      echo "没有 pid 文件"
-    fi
+    stop_proc
+    ;;
+  restart)
+    stop_proc
+    sleep 0.5
+    exec bash "$0"
     ;;
   status)
     if alive; then
       echo "运行中 → http://$HOSTSHOW:$PORT  pid=$(cat "$PIDF" 2>/dev/null || echo '?')"
-      curl -s -m 5 "http://127.0.0.1:$PORT/health" | head -c 300; echo
+      curl -s -m 5 "http://$PROBE_HOST:$PORT/health" | head -c 300; echo
     else
       echo "未运行"
     fi

@@ -94,21 +94,24 @@ a{color:#7aa2ff}
 <script>
 var $=function(id){return document.getElementById(id)};
 function msg(t,c){var m=$('msg');m.textContent=t;m.className=c||'';}
+function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];});}
 var adminTok=localStorage.getItem('mcloud_admin')||'';
-function api(path,opt){
+function api(path,opt,retried){
   opt=opt||{};
   var h={'content-type':'application/json'};
   for(var k in (opt.headers||{}))h[k]=opt.headers[k];
   if(adminTok)h['x-admin-token']=adminTok;
   return fetch(path,{method:opt.method||'GET',headers:h,body:opt.body}).then(function(r){
-    if(r.status===403){
+    if(r.status===403&&!retried){
       var t=prompt('需要管理令牌（adminToken）才能从非本机修改设置：',adminTok);
-      if(t){adminTok=t;localStorage.setItem('mcloud_admin',t);return api(path,opt);}
+      if(t){adminTok=t;localStorage.setItem('mcloud_admin',t);return api(path,opt,true);}
     }
     return r.json().catch(function(){return {ok:false,error:{message:'非 JSON 响应 '+r.status}}});
+  }).catch(function(e){
+    return {ok:false,error:{message:'网络请求失败：'+(e&&e.message?e.message:'无法连接服务')}};
   });
 }
-function chip(k,v){return '<span class="chip">'+k+' <b>'+v+'</b></span>';}
+function chip(k,v){return '<span class="chip">'+esc(k)+' <b>'+esc(v)+'</b></span>';}
 
 function renderModels(list,source,when){
   list=list||[];
@@ -119,7 +122,7 @@ function renderModels(list,source,when){
   $('mlist').innerHTML = list.map(function(m){
     var tag = m.current ? (' · <span class="cur">当前</span>') : '';
     // 这个接口不按倍率计费，倍率是误导信息，不展示
-    return '<div class="mrow"><span>' + m.code + '</span><span class="sub">' + (m.name||'') + tag + '</span></div>';
+    return '<div class="mrow"><span>' + esc(m.code) + '</span><span class="sub">' + esc(m.name||'') + tag + '</span></div>';
   }).join('');
 }
 function load(){
@@ -133,7 +136,7 @@ function load(){
       +chip('forceLlm',j.forceLlm?'on':'off')
       +chip('token x',j.usageScale);
     $('model').innerHTML=j.models.map(function(m){
-      return '<option value="'+m.code+'"'+(m.code===j.model?' selected':'')+'>'+m.code+'</option>';
+      return '<option value="'+esc(m.code)+'"'+(m.code===j.model?' selected':'')+'>'+esc(m.code)+'</option>';
     }).join('');
     $('port').value=j.port;
     $('usage').value=j.usageScale;
