@@ -17,9 +17,11 @@ import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
 
-const REPO = path.resolve(import.meta.dirname, '../..');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const REPO = path.resolve(__dirname, '../..');
 // SERVER_MJS 可指定被测单文件（做版本对照时用：SERVER_MJS=/path/to/old/server.mjs）
 const SRC = process.env.SERVER_MJS || path.join(REPO, 'server.mjs');
 

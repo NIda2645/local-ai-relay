@@ -7,8 +7,10 @@
 import fs from 'node:fs';
 import vm from 'node:vm';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const SRC = path.resolve(import.meta.dirname, '../../server.mjs');
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SRC = path.resolve(__dirname, '../../server.mjs');
 const src = fs.readFileSync(SRC, 'utf8');
 
 function grab(re, name) {

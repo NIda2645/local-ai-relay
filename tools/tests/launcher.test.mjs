@@ -50,8 +50,17 @@ t('start.ps1 能被 PowerShell 解析（真正的语法门）', () => {
   const p = path.join(ROOT, 'start.ps1').replace(/'/g, "''");
   const script = `$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${p}',[ref]$null,[ref]$e); ` +
     `if($e.Count){ $e[0].Message; exit 1 } else { 'parse ok' }`;
-  const r = spawnSync('powershell.exe', ['-NoProfile', '-Command', script], { encoding: 'utf8' });
-  if (r.error) throw new Error('无法调用 powershell.exe: ' + r.error.message);
+  const bins = process.platform === 'win32' ? ['powershell.exe', 'pwsh'] : ['pwsh', 'powershell.exe'];
+  let r = null;
+  for (const bin of bins) {
+    const res = spawnSync(bin, ['-NoProfile', '-Command', script], { encoding: 'utf8' });
+    if (!res.error || res.error.code !== 'ENOENT') { r = res; break; }
+  }
+  if (!r) {
+    if (process.platform !== 'win32') { console.log('     (非 Windows 环境无 PowerShell，跳过语法解析)'); return; }
+    throw new Error('无法调用 powershell.exe / pwsh');
+  }
+  if (r.error) throw new Error('无法调用 PowerShell: ' + r.error.message);
   if (r.status !== 0) throw new Error('解析失败: ' + String(r.stdout || r.stderr).trim().slice(0, 300));
 });
 
