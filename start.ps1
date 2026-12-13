@@ -204,6 +204,10 @@ switch ($Action.ToLower()) {
         }
         # 机器可读的一行：优先读 /health 的实例身份字段（server.mjs >= 02ce111），
         # 旧版本缺字段时回退到本地计算，保证两代实例都能用这一行。
+        # DESIGN NOTE（别删 srcSha）：它存在的目的不是"展示版本"，而是捕捉
+        # 「文件已替换、进程没重启」。实测 2026-12-13 12:25：只换 server.mjs 未重启，
+        # status 仍显示旧 pid 3928，但 srcSha 已是新文件的哈希——一眼看出不一致。
+        # 想删这个字段之前先读这段：删掉后这类事故又只能靠猜。
         $ownerNow = Get-PortOwner
         $cfgState = "missing"; if (Test-Path $Cfg) { $cfgState = "present" }
         $blob = "?"
