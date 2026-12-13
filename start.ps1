@@ -41,6 +41,9 @@ if (Test-Path $PkgFile) {
     try { $Version = (Get-Content $PkgFile -Raw | ConvertFrom-Json).version } catch {}
 }
 
+# 每份日志都要能对上同一个实例：启动器先打一行带时间/pid/目录的头（start.log 里可见）
+Write-Host ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] start.ps1 action=" + $Action + " pid=" + $PID + " dir=" + $Dir)
+
 function Get-Health {
     # Returns parsed /health JSON, or $null. Also proves the listener is *our* service,
     # not some unrelated program that happens to occupy the port.
@@ -85,9 +88,15 @@ function Get-PortOwner {
 }
 
 function Describe-Proc([int]$procId) {
-    $p = Get-CimInstance Win32_Process -Filter "ProcessId=$procId" -ErrorAction SilentlyContinue
+    # 不用 WMI（CommandLine 查询在这台机器上偶发卡死）；用 Get-Process 拿 exe 路径与启动时间，
+    # 足以区分"哪个目录起的实例"。
+    $p = Get-Process -Id $procId -ErrorAction SilentlyContinue
     if (-not $p) { return "" }
-    return "$($p.Name) pid=$procId"
+    $path = ""
+    try { $path = $p.Path } catch {}
+    $started = ""
+    try { $started = $p.StartTime.ToString("MM-dd HH:mm:ss") } catch {}
+    return "$($p.ProcessName) pid=$procId path=$path started=$started"
 }
 
 function Rotate-Logs {
@@ -175,11 +184,11 @@ switch ($Action.ToLower()) {
 
     "status" {
         $h = Get-Health
+        $known = if (Test-Path $PidFile) { (Get-Content $PidFile -Raw).Trim() } else { "" }
+        if (-not $known) { $known = "?" }
         if ($h) {
             # .pid can be missing/stale (e.g. started by another tool); fall back to the
             # actual listener so status never prints a useless "pid=?".
-            $known = if (Test-Path $PidFile) { (Get-Content $PidFile -Raw).Trim() } else { "" }
-            if (-not $known) { $known = "?" }
             $owner = Get-PortOwner
             Write-Host "running  http://127.0.0.1:$Port  pid=$known listener=$owner  version=$Version"
             Write-Host ("health   models=" + (@($h.models).Count) + " model=" + $h.model + " tokenExpires=" + $h.tokenExpiresAt)
@@ -191,6 +200,14 @@ switch ($Action.ToLower()) {
                 Write-Host "not running"
             }
         }
+        # 机器可读的一行：桌面入口/脚本可以只解析这一行，不用猜三份日志
+        $ownerNow = Get-PortOwner
+        $cfgState = "missing"; if (Test-Path $Cfg) { $cfgState = "present" }
+        $blob = "?"
+        try { $blob = (Get-FileHash (Join-Path $Dir "server.mjs") -Algorithm SHA256).Hash.Substring(0, 12).ToLower() } catch {}
+        $authState = "unknown"
+        if ($h) { $authState = "scope=$($h.authScope) authorization=$($h.authorizationConfigured) apiKey=$($h.apiKeyConfigured)" }
+        Write-Host ("STATUS pid={0} listener={1} port={2} version={3} config={4} blob={5} {6}" -f $known, $ownerNow, $Port, $Version, $cfgState, $blob, $authState)
     }
 
     "version" {
@@ -381,12 +398,22 @@ switch ($Action.ToLower()) {
         $owner = Get-PortOwner
         if ($owner -gt 0) {
             $desc = Describe-Proc $owner
-            if ($desc -like "node.exe*") {
+            if ($desc -like "node*") {
                 Write-Host "port $Port held by $desc that is not answering /health - run: start.cmd restart"
+                Write-Host "  hint: an instance started from another folder (e.g. the source tree without config.json)"
+                Write-Host "        will listen here with auth disabled; stop it before starting this folder's instance."
             } else {
                 Write-Host "port $Port already used by $desc - free it first"
             }
             exit 1
+        }
+
+        if (-not (Test-Path $Cfg)) {
+            Write-Host ""
+            Write-Host "  WARNING: config.json is missing in $Dir"
+            Write-Host "           starting without it means: no upstream token, no apiKey, auth disabled."
+            Write-Host "           if you did not intend a first-run setup, you are probably starting from the wrong folder."
+            Write-Host ""
         }
 
         $node = Find-Node
