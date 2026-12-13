@@ -69,6 +69,20 @@ End If
 
 ' "already running" also counts as success (start.ps1 prints it).
 If InStr(txt, "started http") = 0 And InStr(txt, "already running") = 0 Then
+    ' Double-click races: two launches can both decide "not running", both spawn node,
+    ' the loser exits 1 while the winner is still binding. Poll start.ps1 "running"
+    ' (exit 0 = healthy) for up to ~10s before showing an error box.
+    Dim probe, tries
+    probe = 1
+    For tries = 1 To 20
+        probe = sh.Run("cmd /c " & q & "powershell -NoProfile -ExecutionPolicy Bypass -File " & q & ps1 & q & " running" & q, 0, True)
+        If probe = 0 Then Exit For
+        WScript.Sleep 500
+    Next
+    If probe = 0 Then
+        Trace "OK (health recovered after start race)"
+        WScript.Quit 0
+    End If
     Trace "FAILED, log=" & Replace(txt, vbCrLf, " | ")
     If Trim(txt) = "" Then txt = "(start.log is empty)"
     ' message boxes drop very long bodies; keep the tail where the real error is
