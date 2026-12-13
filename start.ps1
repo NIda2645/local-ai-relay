@@ -5,6 +5,8 @@
 # text would turn into mojibake and swallow the following brace ("Missing closing
 # }"). The BOM tells it UTF-8. start.cmd and start-hidden.vbs must stay ASCII,
 # because cmd.exe and the VBS host do not honour a BOM the same way.
+# EDITOR WARNING: some text-editing tools rewrite the file without the BOM.
+# After any edit, verify the first three bytes are EF BB BF before committing.
 #
 # NOTE: Start-Process is NOT used here. PS 5.1 builds an environment dictionary
 # when starting a process and throws "An item with the same key has already been
@@ -200,14 +202,24 @@ switch ($Action.ToLower()) {
                 Write-Host "not running"
             }
         }
-        # 机器可读的一行：桌面入口/脚本可以只解析这一行，不用猜三份日志
+        # 机器可读的一行：优先读 /health 的实例身份字段（server.mjs >= 02ce111），
+        # 旧版本缺字段时回退到本地计算，保证两代实例都能用这一行。
         $ownerNow = Get-PortOwner
         $cfgState = "missing"; if (Test-Path $Cfg) { $cfgState = "present" }
         $blob = "?"
         try { $blob = (Get-FileHash (Join-Path $Dir "server.mjs") -Algorithm SHA256).Hash.Substring(0, 12).ToLower() } catch {}
-        $authState = "unknown"
-        if ($h) { $authState = "scope=$($h.authScope) authorization=$($h.authorizationConfigured) apiKey=$($h.apiKeyConfigured)" }
-        Write-Host ("STATUS pid={0} listener={1} port={2} version={3} config={4} blob={5} {6}" -f $known, $ownerNow, $Port, $Version, $cfgState, $blob, $authState)
+        if ($h) {
+            $hPid   = if ($null -ne $h.pid) { $h.pid } else { $known }
+            $hVer   = if ($h.pkgVersion) { $h.pkgVersion } else { $Version }
+            $hHead  = if ($h.head) { $h.head } else { "?" }
+            $hSha   = if ($h.srcSha) { $h.srcSha } else { $blob }
+            $hCfg   = if ($null -ne $h.configLoaded) { $(if ($h.configLoaded) { "present" } else { "missing" }) } else { $cfgState }
+            $hScope = if ($h.authScope) { $h.authScope } else { "?" }
+            $hUp    = if ($null -ne $h.uptimeSec) { "$($h.uptimeSec)s" } else { "?" }
+            Write-Host ("STATUS pid={0} listener={1} port={2} version={3} head={4} srcSha={5} config={6} scope={7} uptime={8}" -f $hPid, $ownerNow, $Port, $hVer, $hHead, $hSha, $hCfg, $hScope, $hUp)
+        } else {
+            Write-Host ("STATUS pid={0} listener={1} port={2} version={3} head=? srcSha={4} config={5} scope=unknown uptime=?" -f $known, $ownerNow, $Port, $Version, $blob, $cfgState)
+        }
     }
 
     "version" {
