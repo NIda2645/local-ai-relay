@@ -116,6 +116,13 @@ const CASES = {
     ],
     expect: { keeps: '先写文件', noMarkup: true, notShownAsText: true },
   },
+  // 【2026-12-13 真实会话 turn14】小段解析失败 + 尾部 DSML 闭合：
+  // 旧版把空壳开标签与闭合残片一起 escapeMarks 后当正文发出，用户看到
+  // `<call></｜｜DSML｜｜ calls>`（零宽空格挡在中间，肉眼像标记残渣）。
+  PROSE_CLOSE_RESIDUE: {
+    chunks: ['现在执行移动。\n\n\n<call></｜｜DSML｜｜ calls>'],
+    expect: { keeps: '现在执行移动', noResidue: true, notShownAsText: true },
+  },
   // 【2026-12-06 压测 p15 变体】正文 + 孤立的 DSML 残渣：残渣在正文之后，
   // 旧的收尾补发（visible !== emitted 时补 rest）会把它们再送一遍。
   PROSE_RESIDUE: {
@@ -259,6 +266,7 @@ async function main() {
       if (c.expect.calls !== undefined && calls !== c.expect.calls) problems.push(`调用数 ${calls} ≠ ${c.expect.calls}`);
       if (c.expect.noBareJson && /\{"id"\s*:\s*"call_/.test(text)) problems.push('正文里残留了裸 JSON 调用');
       if (c.expect.noMarkup && hasRaw) problems.push('正文里出现了裸工具标记');
+      if (c.expect.noResidue && /<call|<\/｜|<tool_call/.test(plain)) problems.push('正文里出现了标记残片');
       if (c.expect.keeps && !text.includes(c.expect.keeps)) problems.push(`正文缺少「${c.expect.keeps}」`);
       if (c.expect.shownAsText && !shown) problems.push('该按文本显示的标记被吞了');
       if (c.expect.notShownAsText && shown) problems.push('超长工具块被显示成了文本（会泄漏调用原文）');

@@ -6580,6 +6580,17 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
           || /^<[｜|]{0,2}\s*DSML[｜|]{0,2}\s*invoke\s+name\s*=\s*"([^"]{1,64})"/i.exec(s0);
         return !!(m && names.has(m[1]));
       };
+      // 【2026-12-13】纯闭合残片（`</｜｜DSML｜｜ calls>`、`</tool_call>` 等）不得当正文发。
+      // 实测 turn 14 step 3 正文尾部出现 `<` + 零宽空格 + `/｜｜DSML｜｜ calls>`：
+      // 它是小段解析失败分支 escapeMarks 的产物，用户看到的就是一坨标记残渣。
+      const CLOSE_TAG_RE = /<\/[^>\n]{0,40}>/g;
+      const onlyClosingResidue = (s) => {
+        const t = String(s || '').trim();
+        if (!t) return true;
+        return t.replace(CLOSE_TAG_RE, '').trim() === '';
+      };
+      const stripTrailingCloses = (s) => String(s || '').replace(/(?:<\/[^>\n]{0,40}>\s*)+$/, '').trim();
+
       const handleBody = (d, base) => {
         // 上一块末尾可能是被切断的标记前缀（实测上游按 token 切流，`<tool_` 与
         // `call>{…}` 常落在两帧里），必须拼起来再判，否则前半截照样漏成正文。
@@ -6635,8 +6646,12 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
                 console.warn('[stream] 引用态下的超长工具块按真实调用处理（'
                   + head0.length + ' 字符），不显示为正文');
               } else {
-                const asText = escapeMarks(head0);
-                if (asText) emit(asText);
+                if (!onlyClosingResidue(head0)) {
+                  const asText = escapeMarks(head0);
+                  if (asText) emit(asText);
+                } else {
+                  console.warn('[stream] 丢弃纯闭合标记残片（引用态）：' + JSON.stringify(head0.slice(0, 40)));
+                }
               }
             } else if (isDeclaredCall(head0)) {
               console.log('[stream] 正文内的工具标记已移除（只走 tool_calls 帧，模型把它写在了正文中间）');
@@ -6659,8 +6674,17 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
               // 模型写错格式时，宁可让用户看到它写了什么，也不要凭空吞掉半句。
               // 大段仍丢弃：那多半是几 KB 的调用原文，显示出来只是刷屏。
               if (!looksLikeDeclaredCallBlock(head0) && head0.length <= QUOTED_CALL_MAX) {
-                const asText = escapeMarks(head0);
-                if (asText) emit(asText);
+                const cleaned = stripTrailingCloses(head0);
+                // 只剩一个空壳开标签（`<call>`/`<tool_call>`）也算残片，整段丢弃。
+                const inner = cleaned.replace(/^<\s*(?:tool_call|call)\b[^>]*>/i, '').trim();
+                if (!inner) {
+                  console.warn('[stream] 丢弃空壳标记残片：' + JSON.stringify(head0.slice(0, 40)));
+                } else if (!onlyClosingResidue(cleaned)) {
+                  const asText = escapeMarks(cleaned);
+                  if (asText) emit(asText);
+                } else {
+                  console.warn('[stream] 丢弃纯闭合标记残片：' + JSON.stringify(head0.slice(0, 40)));
+                }
               }
             }
             seg = rest;
