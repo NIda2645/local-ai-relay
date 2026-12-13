@@ -55,8 +55,13 @@ const stamp = () => {
 const STARTED_AT = new Date().toISOString();
 /** 本文件内容指纹（/health 展示；用来判断「文件换了但进程没重启」） */
 const SRC_SHA256 = (() => {
-  try { return crypto.createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex').slice(0, 12); }
-  catch { return '?'; }
+  try {
+    // 【2026-12-13】必须先归一化行尾再算。Windows 部署文件是 CRLF、仓库与手机是 LF，
+    // 不归一的话两端 srcSha 永远对不上（实测 4301f481fc97 vs f59818fd1df4），
+    // 这个「文件换没换 / 进程重没重启」的判据就废了一半。
+    const raw = fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').replace(/\r\n/g, '\n');
+    return crypto.createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 12);
+  } catch { return '?'; }
 })();
 /** git HEAD 短 sha（部署目录通常没有 .git，读不到就 '?'；由启动脚本/用户填 DSH_GIT_HEAD 可覆盖） */
 const GIT_HEAD = (() => {
