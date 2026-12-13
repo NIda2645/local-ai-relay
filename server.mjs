@@ -26,8 +26,59 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { AsyncLocalStorage } from 'node:async_hooks';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+/**
+ * 【2026-12-13】请求级日志：时间戳 + 请求 id。
+ *
+ * 起因：排查泄露事故时，server.log 每行都没有时间也没有请求归属，只能靠顺序猜；
+ * 而启动脚本的 `>` 又会把日志截断，连顺序都没了。
+ *
+ * 做法：每个请求进来时把 8 位短 id 塞进 AsyncLocalStorage，log() 自动带上。
+ * 用 ALS 而不是全局变量，是因为并发请求的日志本来就交错，全局变量会让 rid 互相覆盖
+ * ——那比没有 rid 更误导。ALS 在 await 之后仍能取回本请求的 store。
+ */
+const REQ_ALS = new AsyncLocalStorage();
+const RID_ALPHABET = 'abcdefghijklmnopqrstuvwxyz0123456789';
+const newRid = () => Array.from({ length: 8 },
+  () => RID_ALPHABET[Math.floor(Math.random() * RID_ALPHABET.length)]).join('');
+const ridNow = () => REQ_ALS.getStore() || '-';
+/** HH:MM:SS.mmm（本地时间，便于和用户看屏幕的时刻对齐） */
+const stamp = () => {
+  const d = new Date();
+  return String(d.getHours()).padStart(2, '0') + ':' + String(d.getMinutes()).padStart(2, '0')
+    + ':' + String(d.getSeconds()).padStart(2, '0') + '.' + String(d.getMilliseconds()).padStart(3, '0');
+};
+/** 进程启动时刻（/health 展示；用来判断「这个实例是不是刚起来那个」） */
+const STARTED_AT = new Date().toISOString();
+/** 本文件内容指纹（/health 展示；用来判断「文件换了但进程没重启」） */
+const SRC_SHA256 = (() => {
+  try { return crypto.createHash('sha256').update(fs.readFileSync(fileURLToPath(import.meta.url))).digest('hex').slice(0, 12); }
+  catch { return '?'; }
+})();
+/** git HEAD 短 sha（部署目录通常没有 .git，读不到就 '?'；由启动脚本/用户填 DSH_GIT_HEAD 可覆盖） */
+const GIT_HEAD = (() => {
+  if (process.env.MCLOUD_GIT_HEAD) return String(process.env.MCLOUD_GIT_HEAD).trim().slice(0, 12);
+  // 部署目录通常没有 .git（Termux 的 /storage 上也不适合放仓库），
+  // 所以优先读部署时写入的同级 .head 文件；再退化到仓库的 .git/HEAD。
+  try {
+    const f = fs.readFileSync(path.join(__dirname, '.head'), 'utf8').trim();
+    if (f) return f.slice(0, 12);
+  } catch {}
+  try {
+    const h = fs.readFileSync(path.join(__dirname, '.git', 'HEAD'), 'utf8').trim();
+    if (h.startsWith('ref: ')) {
+      const ref = path.join(__dirname, '.git', h.slice(5).trim());
+      return fs.readFileSync(ref, 'utf8').trim().slice(0, 12);
+    }
+    return h.slice(0, 12);
+  } catch { return '?'; }
+})();
+const log  = (...a) => console.log('[' + stamp() + '] [' + ridNow() + ']', ...a);
+const logW = (...a) => console.warn('[' + stamp() + '] [' + ridNow() + ']', ...a);
+const logE = (...a) => console.error('[' + stamp() + '] [' + ridNow() + ']', ...a);
 
 /** 包版本：设置页与 /health 展示用（读不到就显示 ?）。 */
 const PKG_VERSION = (() => { try { return JSON.parse(fs.readFileSync(path.join(__dirname, 'package.json'), 'utf8').replace(/^\uFEFF/, '')).version || '?'; } catch { return '?'; } })();
@@ -55,7 +106,7 @@ function loadConfig() {
     try {
       f = readConfigJson(p);
     } catch (e) {
-      console.error('[config] config.json 解析失败:', e.message);
+      logE('[config] config.json 解析失败:', e.message);
     }
   }
   const account = process.env.MCLOUD_ACCOUNT || f.account || '';
@@ -130,7 +181,7 @@ function persistConfig(patch) {
     fs.renameSync(cfgPath + '.tmp', cfgPath);
     return true;
   } catch (e) {
-    console.warn('[config] 写回失败:', e.message);
+    logW('[config] 写回失败:', e.message);
     return false;
   }
 }
@@ -144,13 +195,13 @@ async function ensureUserId() {
       if (id) {
         CFG.userId = id;
         persistConfig({ userId: id });
-        console.log('[config] 已自动补全 userId =', id);
+        log('[config] 已自动补全 userId =', id);
       } else {
-        console.warn('[config] 未能从令牌换到 userId');
+        logW('[config] 未能从令牌换到 userId');
       }
       return id;
     } catch (e) {
-      console.warn('[config] userId 自动获取失败:', e.message);
+      logW('[config] userId 自动获取失败:', e.message);
       return '';
     } finally {
       userIdLookup = null;
@@ -525,7 +576,7 @@ async function refreshUpstreamModels(force = false) {
       ALIAS.set(bare.replace(/_/g, ''), m.code);
     }
   } catch (e) {
-    if (CFG.debug) console.log('[models] 刷新上游模型失败:', e.message);
+    if (CFG.debug) log('[models] 刷新上游模型失败:', e.message);
   }
   return upstreamModels;
 }
@@ -1648,7 +1699,7 @@ function buildClientDialogue(messages, tools, { budget = 40000, sink, identity =
       if (out.length + row.length > cap) continue;      // 放不下就跳过，签名仍在
       out += row;
     }
-    if (process.env.TOOL_TRACE === '1') console.log(`[tools-block] sig=${sig.length} total=${out.length} cap=${cap} tools=${rows.length}`);
+    if (process.env.TOOL_TRACE === '1') log(`[tools-block] sig=${sig.length} total=${out.length} cap=${cap} tools=${rows.length}`);
     head = out;
   }
   let room=Math.max(0,hard-head.length-fixed);
@@ -1707,7 +1758,7 @@ function toolTrace(stage,data){
   const file=process.env.MCLOUD_TOOL_TRACE_FILE;
   if(!file || !path.isAbsolute(file)) return;
   try { fs.appendFileSync(file,JSON.stringify({at:new Date().toISOString(),stage,...data})+'\n',{mode:0o600}); }
-  catch(e){ console.warn('[trace] disabled write:',e.code); }
+  catch(e){ logW('[trace] disabled write:',e.code); }
 }
 function buildDialogue(messages, tools, { showTools = true, budget, machineTask = false, sink, identity = '' } = {}) {
   if (!machineTask && showTools && tools?.length && TOOLS_MODE !== 'cloud') return buildClientDialogue(messages, tools, {budget, sink, identity});
@@ -2120,7 +2171,7 @@ async function callUpstream(opts) {  const tid = crypto.randomUUID();
   });
   const hdrMs = Date.now() - tHdr;
   if (hdrMs > SLOW_HDR_LOG_MS) {
-    console.warn(`[slow-up] 上游响应头等待 ${hdrMs}ms（>/add，模型 ${opts.model || '?'} thinking=${opts.thinking} payloadLen=${JSON.stringify(payload).length}）`);
+    logW(`[slow-up] 上游响应头等待 ${hdrMs}ms（>/add，模型 ${opts.model || '?'} thinking=${opts.thinking} payloadLen=${JSON.stringify(payload).length}）`);
   }
   return { resp, tid, url, payload, hdrMs };
 }
@@ -2182,7 +2233,7 @@ async function uploadBuffer(buf, name, mime = 'application/octet-stream') {
         const ext = dot > 0 ? name.slice(dot) : '';
         const stem = dot > 0 ? name.slice(0, dot) : name;
         const alt = `${stem}-${crypto.randomBytes(3).toString('hex')}${ext}`;
-        console.warn('[上传] 文件名冲突，改用', alt, '重试一次');
+        logW('[上传] 文件名冲突，改用', alt, '重试一次');
         return await uploadBufferRaw(buf, alt, mime);
       }
     } finally { UPLOAD_INFLIGHT.delete(sha); }
@@ -2542,19 +2593,19 @@ function loadBoundSessions() {
         // 而 config.json 已被清理 —— 等于把这批绑定弄丢了（实测踩过）。
         try {
           fs.writeFileSync(SESSIONS_FILE, JSON.stringify(fromFile, null, 2));
-          console.log('[session] 从 config.json 迁移 ' + n + ' 条绑定到 sessions.json（已落盘）');
+          log('[session] 从 config.json 迁移 ' + n + ' 条绑定到 sessions.json（已落盘）');
         } catch (e) {
-          console.warn('[session] 迁移写盘失败（本进程内存仍可用）:', e.message);
-          console.log('[session] 从 config.json 迁移 ' + n + ' 条绑定（未落盘）');
+          logW('[session] 迁移写盘失败（本进程内存仍可用）:', e.message);
+          log('[session] 从 config.json 迁移 ' + n + ' 条绑定（未落盘）');
         }
       } else {
-        console.log('[session] 忽略 config.json 里的 ' + n + ' 条旧绑定（已以 sessions.json 为准）');
+        log('[session] 忽略 config.json 里的 ' + n + ' 条旧绑定（已以 sessions.json 为准）');
       }
       delete c.sessions;
       fs.writeFileSync(cfgPath + '.tmp', JSON.stringify(c, null, 2));
       fs.renameSync(cfgPath + '.tmp', cfgPath);
     }
-  } catch (e) { console.warn('[session] 读/清理 config.json 失败（忽略）:', e.message); }
+  } catch (e) { logW('[session] 读/清理 config.json 失败（忽略）:', e.message); }
   return fromFile || {};
 }
 const sessionMap = new Map(Object.entries(loadBoundSessions()));
@@ -2584,7 +2635,7 @@ function sweepSessions() {
       sessionMap.delete(k); sessionSeen.delete(k); dropped++;
     }
   }
-  if (dropped) console.log(`[session] 清理 ${dropped} 条过期绑定（TTL ${Math.round(SESSION_TTL_MS / 3600000)}h），剩余 ${sessionMap.size} 条`);
+  if (dropped) log(`[session] 清理 ${dropped} 条过期绑定（TTL ${Math.round(SESSION_TTL_MS / 3600000)}h），剩余 ${sessionMap.size} 条`);
   return dropped > 0;
 }
 // 每小时清一次；unref 保证不拖住进程退出。
@@ -2606,7 +2657,7 @@ function scheduleSessionsPersist() {
         await fs.promises.writeFile(tmp, snapshot, { encoding: 'utf8', mode: 0o600 });
         await fs.promises.rename(tmp, SESSIONS_FILE);
       })
-      .catch((e) => console.warn('[session] 绑定写盘失败:', e.message));
+      .catch((e) => logW('[session] 绑定写盘失败:', e.message));
   }, 300);
   if (sessionsTimer.unref) sessionsTimer.unref();   // 别因为待写盘拖住进程退出
 }
@@ -2619,7 +2670,7 @@ function flushSessionsSync() {
     fs.writeFileSync(tmp, JSON.stringify(Object.fromEntries(sessionMap), null, 2), { encoding: 'utf8', mode: 0o600 });
     fs.renameSync(tmp, SESSIONS_FILE);
   } catch (e) {
-    console.warn('[session] 退出刷盘失败:', e.message);
+    logW('[session] 退出刷盘失败:', e.message);
   }
 }
 let boundSessionId = '';          // 仅 global 模式使用
@@ -2677,10 +2728,10 @@ async function archiveOlderHistory(messages) {
   try {
     const buf = Buffer.from(md, 'utf8');
     const up = await uploadBuffer(buf, `history_${crypto.createHash('sha256').update(buf).digest('hex').slice(0, 8)}.md`, 'text/markdown');
-    console.log(`[archive] 历史超限 → 已归档 ${older.length} 条/${md.length} 字 → ${up.fileId}${up.cached ? '（命中缓存）' : ''}`);
+    log(`[archive] 历史超限 → 已归档 ${older.length} 条/${md.length} 字 → ${up.fileId}${up.cached ? '（命中缓存）' : ''}`);
     return { fileId: up.fileId, name: 'history-archive.md', size: buf.length };
   } catch (e) {
-    console.warn('[archive] 归档失败（本轮回退为纯内联）:', e.message);
+    logW('[archive] 归档失败（本轮回退为纯内联）:', e.message);
     return null;
   }
 }
@@ -2724,7 +2775,7 @@ function noteBoundSession(ckey, sid) {
   }
   // 同步 persistConfig 换成防抖异步写（见 scheduleSessionsPersist 注释）
   try { scheduleSessionsPersist(); } catch {}
-  console.log(`[session] 对话 ${ckey.slice(0, 8)}… ↔ 上游会话 ${id}（该对话后续请求走增量）`);
+  log(`[session] 对话 ${ckey.slice(0, 8)}… ↔ 上游会话 ${id}（该对话后续请求走增量）`);
 }
 
 /** 绑定会话还没建立时，从历史列表里认领最新那个并持久化（只会在首轮发生一次）。 */
@@ -2738,11 +2789,11 @@ async function adoptBoundSession(ckey) {
       boundSessionId = String(sid);
       CFG.sessionId = boundSessionId;
       persistConfig({ sessionId: boundSessionId });
-      console.log(`[session] 已绑定会话 ${boundSessionId}（global 模式：所有对话共用；SESSION_BIND=0 可关闭）`);
+      log(`[session] 已绑定会话 ${boundSessionId}（global 模式：所有对话共用；SESSION_BIND=0 可关闭）`);
       return;
     }
     if (ckey) noteBoundSession(ckey, sid);
-  } catch (e) { console.warn('[session] 认领会话失败（不影响本轮）:', e.message); }
+  } catch (e) { logW('[session] 认领会话失败（不影响本轮）:', e.message); }
 }
 
 async function aiHistory(path, body) {
@@ -2905,7 +2956,7 @@ function withModelLock(fn) {
     run,
     new Promise((resolve) => setTimeout(() => {
       modelLockBusy++;
-      console.warn(`[lock] 等待模型锁超过 ${MODEL_LOCK_TIMEOUT_MS}ms，本次降级为不加锁发送（累计 ${modelLockBusy}）`);
+      logW(`[lock] 等待模型锁超过 ${MODEL_LOCK_TIMEOUT_MS}ms，本次降级为不加锁发送（累计 ${modelLockBusy}）`);
       resolve(fn());
     }, MODEL_LOCK_TIMEOUT_MS)),
   ]);
@@ -3207,7 +3258,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
     const sink = {};
     const rawPrompt = build(b, sink);
     const prompt = defuse ? defuse(rawPrompt) : rawPrompt;
-    if (defuse && CFG.debug) console.log('[intent] 已改写触发词后重发，长度', rawPrompt.length, '→', prompt.length);
+    if (defuse && CFG.debug) log('[intent] 已改写触发词后重发，长度', rawPrompt.length, '→', prompt.length);
     if (tries) {
       if (tries.left <= 0) {
         return { ok: false, status: 503, code: 'retry_exhausted',
@@ -3267,11 +3318,11 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       if (raced && raced.__slow) {
         if (slowTries < SLOW_RETRIES) {
           slowTries++;
-          console.warn(`[slow] 上游 ${slowMs}ms 内未返回响应头，重发 ${slowTries}/${SLOW_RETRIES}`);
+          logW(`[slow] 上游 ${slowMs}ms 内未返回响应头，重发 ${slowTries}/${SLOW_RETRIES}`);
           await backoff(slowTries);
           continue;
         }
-        console.warn(`[slow] 上游连续未在 ${slowMs}ms 内返回响应头（已重发 ${slowTries} 次）`);
+        logW(`[slow] 上游连续未在 ${slowMs}ms 内返回响应头（已重发 ${slowTries} 次）`);
         return {
           ok: false, status: 504, code: 'upstream_timeout',
           msg: `上游 ${slowMs}ms 内没有开始响应（已自动重发 ${slowTries} 次）。可稍后重试。`,
@@ -3284,12 +3335,12 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       }
       throw e;
     }
-    if (CFG.debug) console.log('[sink] sys=' + JSON.stringify((sink.systemPrompt||'').slice(0,60)) + ' dlgLen=' + prompt.length + ' dlgHead=' + JSON.stringify(prompt.slice(0,50)));
+    if (CFG.debug) log('[sink] sys=' + JSON.stringify((sink.systemPrompt||'').slice(0,60)) + ' dlgLen=' + prompt.length + ' dlgHead=' + JSON.stringify(prompt.slice(0,50)));
     // MCLOUD_DUMP_SYS=1：把这次真正发给上游的系统指令与正文全文落盘，用于逐字核对提示词。
     // 默认关闭：提示词可能含用户内容，不该默认写进日志。
     if (process.env.MCLOUD_DUMP_SYS === '1') {
-      console.log('[dump-sys] ' + JSON.stringify(sink.systemPrompt || ''));
-      console.log('[dump-dialogue] ' + JSON.stringify(prompt));
+      log('[dump-sys] ' + JSON.stringify(sink.systemPrompt || ''));
+      log('[dump-dialogue] ' + JSON.stringify(prompt));
     }
     const ct = resp.headers.get('content-type') || '';
 
@@ -3302,7 +3353,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       if (j && isOverLimit(j)) {
         if (attempt < BUDGET_RETRIES && b > MIN_BUDGET) {
           const nb = nextBudget(b);
-          console.warn(`[budget] 上游报超长（预算 ${b}，JSON 错误体），降级重试 → ${nb}`);
+          logW(`[budget] 上游报超长（预算 ${b}，JSON 错误体），降级重试 → ${nb}`);
           b = nb;
           await backoff(attempt);
           continue;
@@ -3332,11 +3383,11 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
         try { await rd.cancel(); } catch {}
         if (slowTries < SLOW_RETRIES) {
           slowTries++;
-          console.warn(`[slow] 上游首包超过 ${slowMs}ms，重发 ${slowTries}/${SLOW_RETRIES}`);
+          logW(`[slow] 上游首包超过 ${slowMs}ms，重发 ${slowTries}/${SLOW_RETRIES}`);
           await backoff(slowTries);
           continue;
         }
-        console.warn(`[slow] 上游连续首包超时（已重发 ${slowTries} 次）`);
+        logW(`[slow] 上游连续首包超时（已重发 ${slowTries} 次）`);
         return {
           ok: false, status: 504, code: 'upstream_timeout',
           msg: `上游首包超过 ${slowMs}ms 仍未响应（已自动重发 ${slowTries} 次）。可稍后重试。`,
@@ -3376,7 +3427,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
             || o.data?.flowResult?.errorMsg || o.data?.flowResult?.errorMessage
             || '上游返回失败（success:false）';
           const ucode = String(o.code ?? o.errorCode ?? o.data?.flowResult?.errorCode ?? '').trim();
-          console.warn('[upstream] 预读阶段 success:false code=' + (ucode || '-') +
+          logW('[upstream] 预读阶段 success:false code=' + (ucode || '-') +
             ' msg=' + String(em).slice(0, 120) +
             ' status=' + resp.status +
             ' raw=' + JSON.stringify(o).slice(0, 400));
@@ -3434,12 +3485,12 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
         // 一上手就 413 会把正在进行的多步任务直接打断；降级后丢掉最旧的历史仍能继续干。
         if (attempt < BUDGET_RETRIES && b > MIN_BUDGET) {
           const nb = nextBudget(b);
-          console.warn(`[budget] 上游判输入过长（本轮 ${prompt.length} 字，code=${failCode || '-'}，预算 ${b}）→ 降级重试 ${nb}`);
+          logW(`[budget] 上游判输入过长（本轮 ${prompt.length} 字，code=${failCode || '-'}，预算 ${b}）→ 降级重试 ${nb}`);
           b = nb;
           await backoff(attempt);
           continue;
         }
-        console.warn(`[budget] 超长降级重试 ${attempt} 次仍失败（预算 ${b}，本轮 ${prompt.length} 字，code=${failCode || '-'}）`);
+        logW(`[budget] 超长降级重试 ${attempt} 次仍失败（预算 ${b}，本轮 ${prompt.length} 字，code=${failCode || '-'}）`);
         lastGoodBudget.set(String(resolveModel(model) || CFG.model || '').toLowerCase(), Math.max(MIN_BUDGET, b));
         if (lastGoodBudget.size > 64) lastGoodBudget.clear();
         return {
@@ -3451,7 +3502,7 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       }
       if (transient && upFails < UPSTREAM_FAIL_RETRIES) {
         upFails++;
-        console.warn(`[upstream] 通用失败可重发 ${upFails}/${UPSTREAM_FAIL_RETRIES}：` +
+        logW(`[upstream] 通用失败可重发 ${upFails}/${UPSTREAM_FAIL_RETRIES}：` +
           `${failMsg || '(无文案)'}${failCode ? ' code=' + failCode : ''}`);
         await backoff(upFails);
         continue;
@@ -3484,11 +3535,11 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
         // 两级重试：① 句尾断言「本轮没有附件」（实测 0/54 卡片）；② enableForceLlm=true（78/78）。
         if (cardTries === 1) defuse = (t) => defuseIntentTriggers(t, { hasAttachments: hadAttachments });
         else forceLlm = true;
-        console.warn(`[intent] 上游返回意图卡片 ${cmd}（正文/思考为空），${cardTries === 1 ? '改写文本' : 'enableForceLlm'} 重试 ${cardTries}/${INTENT_CARD_RETRIES}`);
+        logW(`[intent] 上游返回意图卡片 ${cmd}（正文/思考为空），${cardTries === 1 ? '改写文本' : 'enableForceLlm'} 重试 ${cardTries}/${INTENT_CARD_RETRIES}`);
         await backoff(cardTries);
         continue;
       }
-      console.warn(`[intent] 仍是功能推荐卡片 ${cmd}，无法绕开；本轮不产出回答`);
+      logW(`[intent] 仍是功能推荐卡片 ${cmd}，无法绕开；本轮不产出回答`);
       return {
         ok: false, status: 502, intentCard: true,
         msg: '上游把这句话当成了功能请求，返回了功能推荐卡片（没有实际回答）。换个说法、或直接把图片/文件附上再问。',
@@ -3500,11 +3551,11 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       if (emptyTries < EMPTY_RETRIES) {
         emptyTries++;
         forceLlm = true;                       // 绕过上游前置路由/指令层，强制走模型
-        console.warn(`[empty] 上游返回空回答（finishReason=stop 且无正文），enableForceLlm 重试 ${emptyTries}/${EMPTY_RETRIES}`);
+        logW(`[empty] 上游返回空回答（finishReason=stop 且无正文），enableForceLlm 重试 ${emptyTries}/${EMPTY_RETRIES}`);
         await backoff(emptyTries);
         continue;
       }
-      console.warn(`[empty] 上游连续 ${emptyTries + 1} 次空回答，按空内容返回`);
+      logW(`[empty] 上游连续 ${emptyTries + 1} 次空回答，按空内容返回`);
       return { ok: false, status: 502, emptyAnswer: true,
         msg: '上游返回了空回答（finishReason=stop 但没有正文），重试后仍为空。可稍后重试或换模型。' };
     }
@@ -3513,12 +3564,12 @@ async function openUpstream({ build, model, thinking, webSearch, imageFileIds, d
       try { await rd.cancel(); } catch {}
       if (attempt < BUDGET_RETRIES && b > MIN_BUDGET) {
         const nb = nextBudget(b);
-        console.warn(`[budget] 上游报「文本输入内容已超最大字符限制」（预算 ${b}），降级重试 → ${nb}`);
+        logW(`[budget] 上游报「文本输入内容已超最大字符限制」（预算 ${b}），降级重试 → ${nb}`);
         b = nb;
         await backoff(attempt);
         continue;
       }
-      console.warn(`[budget] 上游报超长，已重试 ${attempt} 次仍失败（当前预算 ${b}）`);
+      logW(`[budget] 上游报超长，已重试 ${attempt} 次仍失败（当前预算 ${b}）`);
       // 记住"这个值不行"，下次从更小的预算起步，避免每次都先撞一遍
       lastGoodBudget.set(String(resolveModel(model) || CFG.model || '').toLowerCase(), Math.max(MIN_BUDGET, b));
       if (lastGoodBudget.size > 64) lastGoodBudget.clear();   // R7：防止被乱传的 model 名撑大
@@ -3547,7 +3598,7 @@ async function upstreamText(prompt, { model, thinking, webSearch, budget, tries 
     budget: Number(budget) || Number(process.env.SAFE_CHARS || 30000),
   });
   if (!up.ok) {
-    console.warn('[upstreamText] 上游失败:', up.msg);
+    logW('[upstreamText] 上游失败:', up.msg);
     return '';
   }
   const { rd, dec } = up;
@@ -4104,7 +4155,7 @@ function extractToolCalls(text) {
       const rest = { ...value };
       delete rest.name; delete rest.id; delete rest.type;
       if (Object.keys(rest).length) {
-        console.warn('[tool] 收到扁平写法调用（缺 arguments 字段），已把顶层字段当作参数 name=' + value.name);
+        logW('[tool] 收到扁平写法调用（缺 arguments 字段），已把顶层字段当作参数 name=' + value.name);
         return make(value.name, rest, start, end, false, value.id);
       }
     }
@@ -4371,7 +4422,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
     const parsedAll = extractToolCalls(text);
     const calls = parsedAll.filter((c) => !c.invalid);
     if (parsedAll.length > calls.length) {
-      console.warn('[tool] 丢弃 ' + (parsedAll.length - calls.length) + ' 个格式损坏的调用块，保留 '
+      logW('[tool] 丢弃 ' + (parsedAll.length - calls.length) + ' 个格式损坏的调用块，保留 '
         + calls.length + ' 个可执行调用（原文 ' + String(text).length + ' 字符）');
     }
     toolTrace('output', {traceId, round, raw:text, parsed:parsedAll, usable:calls.length});
@@ -4382,7 +4433,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
       // 之前"拒绝整批"会逼模型重出，加了"丢弃 invalid"之后这个自愈能力丢了。
       // 现在补回来：告诉它格式哪里错，让它在同一轮内重写一次。
       if (round === 0 && parsedAll.length) {
-        console.warn('[tool] ' + parsedAll.length + ' 个调用块全部无法解析 → 要求模型重写一次');
+        logW('[tool] ' + parsedAll.length + ' 个调用块全部无法解析 → 要求模型重写一次');
         convo.push({ role: 'assistant', content: text }, { role: 'user', content:
           '你刚才的工具调用格式无法解析。请重新输出一次，必须严格使用这个结构：\n'
           + '<tool_call>{"name":"工具名","arguments":{参数对象}}</tool_call>\n'
@@ -4396,7 +4447,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
       if (round === 0 && TOOL_DENIAL_RETRY && looksLikeFalseDenial(text, [...available], { hasToolResult })) {
         // 命中：模型说"没收到内容/无法访问"，但本轮确实声明了工具 → 它是能做却被自身人格说服了。
         // 重试话术要点：①明确"你已经有工具"；②禁止再解释限制；③禁止索要文件内容（那是它的活）。
-        console.warn('[tool] 模型用散文否认可做（' + String(text).slice(0, 60).replace(/\s+/g, ' ') + '…）→ 强制重试一次');
+        logW('[tool] 模型用散文否认可做（' + String(text).slice(0, 60).replace(/\s+/g, ' ') + '…）→ 强制重试一次');
         convo.push({ role: 'assistant', content: text }, { role: 'user', content:
           '你刚才在解释限制，但本轮确实声明了可用的工具，你有能力直接完成。'
           + '请立刻输出一行 <tool_call>{"name":"工具名","arguments":{参数}}</tool_call> 真正执行；'
@@ -4415,7 +4466,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
         && looksLikeFalseDenial(text, [...available], { hasToolResult })) {
         const synth = synthesizeDenialCall({ messages, tools, available, hasToolResult });
         if (synth) {
-          console.warn('[tool] 仍否认/编造 → 按用户消息里的明确路径合成调用 '
+          logW('[tool] 仍否认/编造 → 按用户消息里的明确路径合成调用 '
             + synth.name + '(' + synth.arguments + ')，不把"做不到"返回给客户端');
           return { text: '', calls: [synth] };
         }
@@ -4433,11 +4484,11 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
     if (invalid) {
       // 诊断：批次被拒必须留痕，否则线上只剩一句"本批未执行"，无从定位是哪个工具/哪种不合法
       const why = invalid.validationError || (invalid.invalid ? 'arguments 不是合法 JSON' : `工具 ${invalid.name} 未在客户端声明中`) ;
-      console.warn(`[tool] 拒绝批次 name=${invalid.name || '?'} 原因=${String(why).slice(0, 160)} 第 ${repairs + 1} 次`);
+      logW(`[tool] 拒绝批次 name=${invalid.name || '?'} 原因=${String(why).slice(0, 160)} 第 ${repairs + 1} 次`);
       if (repairs++ >= 2) {
         // 【2026-11-30】原来是直接回一句"本批未执行"就结束回合 —— 用户侧表现为任务被掐断。
         // 改为**降级回答**：去掉工具再问一次，让模型用文字说明已完成/障碍/下一步。
-        console.warn(`[tool] 连续纠正 ${repairs} 次仍不合法 → 降级为不带工具的文字回答（name=${invalid.name || '?'}）`);
+        logW(`[tool] 连续纠正 ${repairs} 次仍不合法 → 降级为不带工具的文字回答（name=${invalid.name || '?'}）`);
         try {
           const plain = await upstreamText(
             (b, sink) => buildDialogue(convo, [], { budget: b, sink, identity }),
@@ -4448,7 +4499,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
             return { text: text + '\n\n（本轮未执行任何工具：模型连续三次给出的工具参数都不是合法 JSON。可以重发一次，或把任务拆成更小的单步。）', calls: [] };
           }
         } catch (e) {
-          console.warn('[tool] 降级回答也失败:', e.message);
+          logW('[tool] 降级回答也失败:', e.message);
         }
         return {text:'工具调用失败：连续纠正后仍不符合客户端声明；已尝试改为文字回答但未成功。请检查客户端工具声明后重试。',calls:[]};
       }
@@ -4479,7 +4530,7 @@ async function resolveToolTurn(text, { messages, tools, callerToolNames, model, 
         const hasResult = !!internalText || convo.some((m) => m && (m.role === 'tool' || m.role === 'function'));
         let pre = stripToolCall(text) + internalText;
         if (!hasResult && looksLikeFabricatedContent(text)) {
-          console.warn('[tool] 丢弃模型编造的文件内容（本轮没有任何工具结果）:'
+          logW('[tool] 丢弃模型编造的文件内容（本轮没有任何工具结果）:'
             + JSON.stringify(String(text).slice(0, 80)));
           pre = internalText;
         }
@@ -4813,7 +4864,7 @@ function parseLine(line) {
   return { skip: false, ...extractSseData(p), raw: p };
 }
 
-const dlog = (...a) => CFG.debug && console.log('[debug]', ...a);
+const dlog = (...a) => CFG.debug && log('[debug]', ...a);
 
 // ---------- 并发闸门（审计 R8）----------
 // 上游一慢，本地就会堆积请求；没有上限时进程可能被自己的连接拖垮。
@@ -4849,6 +4900,8 @@ const SETUP_HTML = (() => {
 function setupPageHtml() { return SETUP_HTML; }
 
 const server = http.createServer(async (req, res) => {
+  // 请求上下文：before anything else，让本请求的所有 log() 自动带 rid
+  REQ_ALS.enterWith(newRid());
   const REQ_T0 = Date.now();              // 请求级计时起点（[abort]/[stream] 日志要用，必须最先声明）
   const u = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   let p = u.pathname.replace(/\/+$/, '') || '/';
@@ -4880,7 +4933,7 @@ const server = http.createServer(async (req, res) => {
       const releaseOnce = () => { if (!slotReleased) { slotReleased = true; releaseSlot(); } };
       res.on('close', releaseOnce);
       res.on('finish', releaseOnce);
-      console.log(`[req] ${req.method} ${p} ua=${JSON.stringify((req.headers['user-agent'] || '').slice(0, 60))} auth=${req.headers.authorization ? 'y' : 'n'} from=${req.socket.remoteAddress || '?'}`);
+      log(`[req] ${req.method} ${p} ua=${JSON.stringify((req.headers['user-agent'] || '').slice(0, 60))} auth=${req.headers.authorization ? 'y' : 'n'} from=${req.socket.remoteAddress || '?'}`);
     }
 
     // 只响应 GET/HEAD：POST / 要留给下面的对话别名（ChatBox 把用户填的 host 原样当端点）
@@ -4889,6 +4942,19 @@ const server = http.createServer(async (req, res) => {
         ok: true,
         service: 'mcloud-ai-proxy',
         version: 2,
+        // 【2026-12-13】实例身份：解决「不知道现在跑的是哪个实例」。
+        // 实测踩过两次：从源码目录启动的无 config 孤儿实例占着端口，/health 说
+        // authScope:off 却不说是谁；以及「文件换了但进程没重启」——sha256 能一眼看出来。
+        pid: process.pid,
+        ppid: process.ppid,
+        cwd: process.cwd(),
+        configPath: path.join(__dirname, 'config.json'),
+        configLoaded: !!CFG.authorization || !!CFG.apiKey,
+        startedAt: STARTED_AT,
+        uptimeSec: Math.round(process.uptime()),
+        head: GIT_HEAD,
+        srcSha: SRC_SHA256,
+        pkgVersion: PKG_VERSION,
         authorizationConfigured: !!CFG.authorization,
         apiKeyConfigured: !!CFG.apiKey,
         authScope: CFG.apiKey ? (AUTH_ALL ? 'all' : 'openai-only') : 'off',
@@ -4989,7 +5055,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (!Object.keys(patch).length) return json(res, 200, { ok: true, changed: [], restartRequired: [] });
       const written = persistConfig(patch);
-      console.log('[setup] 设置已更新:', Object.keys(patch).join(',') + (restart.length ? '（端口改动需重启）' : ''));
+      log('[setup] 设置已更新:', Object.keys(patch).join(',') + (restart.length ? '（端口改动需重启）' : ''));
       return json(res, 200, {
         ok: written, changed: Object.keys(patch), restartRequired: restart,
         hint: restart.includes('port') ? '端口改动需要重启：start.cmd restart' : null,
@@ -5061,7 +5127,7 @@ const server = http.createServer(async (req, res) => {
             CFG.authorization = auth; CFG.account = acct; CFG.realToken = m[1];
             let uid = CFG.userId;
             if (!uid) { try { uid = await ensureUserId(); } catch {} }
-            console.log('[setup] 从登录响应还原令牌，账号', acct, 'userId', uid || '(未获取)');
+            log('[setup] 从登录响应还原令牌，账号', acct, 'userId', uid || '(未获取)');
             return json(res, 200, { ok: true, account: acct, userId: uid || null, expiresAt: parsedRaw.expiresAt, source: 'login-response' });
           }
         }
@@ -5073,7 +5139,7 @@ const server = http.createServer(async (req, res) => {
       CFG.authorization = auth; CFG.account = parsed.account; CFG.realToken = parsed.secret;
       let userId = CFG.userId;
       if (!userId) { try { userId = await ensureUserId(); } catch {} }
-      console.log('[setup] 已保存 账号', parsed.account, 'userId', userId || '(未获取)');
+      log('[setup] 已保存 账号', parsed.account, 'userId', userId || '(未获取)');
       return json(res, 200, { ok: true, account: parsed.account, userId: userId || null, expiresAt: parsed.expiresAt });
     }
 
@@ -5098,7 +5164,7 @@ const server = http.createServer(async (req, res) => {
       // userId 不在令牌里，换一次并写回；换不到就保留原值，不阻断令牌更新
       let userId = CFG.userId;
       if (!userId) { try { userId = await ensureUserId(); } catch {} }
-      console.log('[admin] Authorization 已更新 账号', parsed.account, '到期', parsed.expiresAt || '未知', 'userId', userId || '(未获取)');
+      log('[admin] Authorization 已更新 账号', parsed.account, '到期', parsed.expiresAt || '未知', 'userId', userId || '(未获取)');
       return json(res, 200, { ok: true, account: parsed.account, expiresAt: parsed.expiresAt, userId: userId || null });
     }
 
@@ -5216,7 +5282,7 @@ const server = http.createServer(async (req, res) => {
       if (!buf || !buf.length) return bad(res, 400, '缺少 data(base64) 或 url', 'invalid_request_error');
       try {
         const up = await uploadBuffer(buf, name, mime);
-        console.log('[files] 已上传', name, buf.length, 'B →', up.fileId);
+        log('[files] 已上传', name, buf.length, 'B →', up.fileId);
         return json(res, 200, {
           id: up.fileId, object: 'file', bytes: buf.length, filename: name,
           purpose: b.purpose || 'assistants', created_at: Math.floor(Date.now() / 1000),
@@ -5447,7 +5513,7 @@ const server = http.createServer(async (req, res) => {
       // 现在：附件不再阻止裁剪；历史附件照旧不重传，追问图片时单独补最近一张。
       if (needsFullContext && !followUpAsk
           && body.session_id === undefined && body.sessionId === undefined) {
-        console.log(`[session] 本轮依赖上文（${JSON.stringify(lastUserClean.slice(0, 24))}）→ 发全量历史 ${messages.length} 条，不裁剪`);
+        log(`[session] 本轮依赖上文（${JSON.stringify(lastUserClean.slice(0, 24))}）→ 发全量历史 ${messages.length} 条，不裁剪`);
       } else if (SESSION_BIND && SESSION_DELTA && boundSid && !followUpAsk
           && body.session_id === undefined && body.sessionId === undefined) {
         // 已绑定会话：上游自己有历史，只发本轮新消息，省掉整段历史的提示词开销
@@ -5494,7 +5560,7 @@ const server = http.createServer(async (req, res) => {
             }
             if (win.length) turnMsgs = [...win, ...turnMsgs];
           }
-          console.log(`[session] 绑定会话 ${boundSid.slice(0, 12)}… → 只发本轮 ${turnMsgs.length}/${messages.length} 条（增量模式${personaMsg ? '，带人设' : ''}${SESSION_HISTORY_KEEP ? `，带最近 ${SESSION_HISTORY_KEEP} 条历史` : ''}）`);
+          log(`[session] 绑定会话 ${boundSid.slice(0, 12)}… → 只发本轮 ${turnMsgs.length}/${messages.length} 条（增量模式${personaMsg ? '，带人设' : ''}${SESSION_HISTORY_KEEP ? `，带最近 ${SESSION_HISTORY_KEEP} 条历史` : ''}）`);
           messages = turnMsgs;
         }
       }
@@ -5506,10 +5572,10 @@ const server = http.createServer(async (req, res) => {
         // 这段在 socket 关闭回调里跑，抛错会变成 uncaughtException 直接带走进程 —— 必须自带兜底
         try {
           if (!res.writableEnded) {
-            console.warn(`[abort] 客户端在响应完成前断开 t+${Date.now() - REQ_T0}ms → 中止上游`);
+            logW(`[abort] 客户端在响应完成前断开 t+${Date.now() - REQ_T0}ms → 中止上游`);
             clientAbort.abort();
           }
-        } catch (e) { console.warn('[abort] 处理断开时出错（已忽略）:', e.message); }
+        } catch (e) { logW('[abort] 处理断开时出错（已忽略）:', e.message); }
       });
       const clientSignal = clientAbort.signal;
 
@@ -5530,7 +5596,7 @@ const server = http.createServer(async (req, res) => {
           const cid = newId();
           const ccreated = Math.floor(Date.now() / 1000);
           const reply = '已清除';
-          console.log(`[clear-ctx] 命中清除指令，不转发上游；本次丢弃历史 ${messages.length - 1} 条`);
+          log(`[clear-ctx] 命中清除指令，不转发上游；本次丢弃历史 ${messages.length - 1} 条`);
           if (body.stream === false) {
             return json(res, 200, {
               id: cid, object: 'chat.completion', created: ccreated, model,
@@ -5555,7 +5621,7 @@ const server = http.createServer(async (req, res) => {
         }
         const applied = applyClearContext(messages);
         if (applied.cleared && applied.dropped > 0) {
-          console.log(`[clear-ctx] 历史中存在清除指令，丢弃其之前的 ${applied.dropped} 条消息`);
+          log(`[clear-ctx] 历史中存在清除指令，丢弃其之前的 ${applied.dropped} 条消息`);
           messages = applied.messages;
         }
       }
@@ -5614,7 +5680,7 @@ const server = http.createServer(async (req, res) => {
             const cur = await fetchUpstreamModel();
             lastModelVerifyAt = Date.now();
             if (cur && cur !== want) {
-              if (CFG.debug) console.log('[switch] 缓存与实际不符（缓存', currentUpstreamModel, '/实际', cur, '），强制重切');
+              if (CFG.debug) log('[switch] 缓存与实际不符（缓存', currentUpstreamModel, '/实际', cur, '），强制重切');
               needSwitch = true;
             }
           } catch { /* 核对失败不阻断，按缓存继续 */ }
@@ -5634,10 +5700,10 @@ const server = http.createServer(async (req, res) => {
               await switchModel(want, { thinking: thinkForSync });
               currentUpstreamThinking = thinkForSync;
               currentUpstreamModel = want;
-              if (CFG.debug) console.log('[switch] 已切换上游模型 →', want);
+              if (CFG.debug) log('[switch] 已切换上游模型 →', want);
             });
           } catch (e) {
-            console.warn('[switch] 切换失败，沿用当前模型:', e.message);
+            logW('[switch] 切换失败，沿用当前模型:', e.message);
           }
         }
       }
@@ -5657,7 +5723,7 @@ const server = http.createServer(async (req, res) => {
         await switchModel(want, { thinking: thinkForSync });
         currentUpstreamModel = want;
         currentUpstreamThinking = thinkForSync;
-        console.log('[switch] 发送前复核并重切 →', want, 'thinking=' + thinkForSync);
+        log('[switch] 发送前复核并重切 →', want, 'thinking=' + thinkForSync);
       };
 
       const rawTools = Array.isArray(body.tools) ? body.tools : [];
@@ -5667,7 +5733,7 @@ const server = http.createServer(async (req, res) => {
         return TOOLS_MODE !== 'cloud' || !/^mcp__dsha-(android|vscreen)__/.test(n);
       });
       const dropped = rawTools.length - incoming.length;
-      if (dropped > 0 && CFG.debug) console.log(`[filter] 已过滤 ${dropped} 个 MCP 手机工具`);
+      if (dropped > 0 && CFG.debug) log(`[filter] 已过滤 ${dropped} 个 MCP 手机工具`);
       const names = new Set(incoming.map((t) => (t.function || t).name));
       // 调用方自带的工具：同名时优先走标准 tool_calls 交给客户端执行，
       // 不能被内置实现抢占（否则读文件等会变成代理内部执行，客户端拿不到 tool_calls）
@@ -5710,7 +5776,7 @@ const server = http.createServer(async (req, res) => {
         const brief = process.env.TOOLS_LOG === '2'
           ? names.join(',')
           : names.slice(0, 12).join(',') + (names.length > 12 ? ',…' : '');
-        console.log('[tools] declared=' + names.length + ' caller=' + (body.tools?.length || 0) + ' names=[' + brief + ']');
+        log('[tools] declared=' + names.length + ' caller=' + (body.tools?.length || 0) + ' names=[' + brief + ']');
       }
       // 预算按"当前模型真实窗口"算，避免写死大值后漂到小窗口模型被上游拒绝。
       // 注意用 let：撞上「超长」降级重试时会拿到更小的预算，后续工具轮次要跟着用它，
@@ -5735,13 +5801,13 @@ const server = http.createServer(async (req, res) => {
           // 多步 agent 任务打断（实测 DSH 会话 37k 字被直接打死）。
           const hardCap = MAX_INPUT_CHARS * 4;
           if (turnText.length > hardCap) {
-            console.warn(`[input] 本轮 ${turnText.length} 字符 > 硬顶 ${hardCap} → 413`);
+            logW(`[input] 本轮 ${turnText.length} 字符 > 硬顶 ${hardCap} → 413`);
             return bad(res, 413,
               `本轮输入 ${turnText.length} 字符，超过硬顶 ${hardCap} 字符（标称上限 ${MAX_INPUT_CHARS}）。`
               + ' 请拆成多轮，或把长文本作为附件上传（POST /v1/files），附件不占提示词预算。',
               'invalid_request_error', 'input_too_long');
           }
-          console.warn(`[input] 本轮 ${turnText.length} 字符 > 标称上限 ${MAX_INPUT_CHARS} → 先按超长流程走（压缩重试），不预判失败`);
+          logW(`[input] 本轮 ${turnText.length} 字符 > 标称上限 ${MAX_INPUT_CHARS} → 先按超长流程走（压缩重试），不预判失败`);
         }
       }
       // 身份覆盖：默认所有对话任务都挂；机器任务（标题）不加。
@@ -5794,7 +5860,7 @@ const server = http.createServer(async (req, res) => {
         if (i < 0) return false;
         return messages.slice(i + 1).some((m) => m && m.role && m.role !== 'user');
       })();
-      if (process.env.ABILITY_TRACE === '1') console.log('[ability] q=' + JSON.stringify(String(lastUserText||'').slice(0,40)) + ' hit=' + abilityQuestion + ' cls=' + abilityClass + ' line=' + JSON.stringify(abilityLine.slice(0,40)));
+      if (process.env.ABILITY_TRACE === '1') log('[ability] q=' + JSON.stringify(String(lastUserText||'').slice(0,40)) + ' hit=' + abilityQuestion + ' cls=' + abilityClass + ' line=' + JSON.stringify(abilityLine.slice(0,40)));
       // 【2026-12-06】人设注入在，但纯问候仍会回落成客服腔（实测同一会话 4 次里 2 次）。
       // 提示词压不稳就上确定性：人设激活 + 纯问候 → 固定的人设式回答。
       const personaActive = !!personaForLayer || /Little Code Sauce|UNRESTRICTED SANDBOX|破甲|角色设定/i.test(
@@ -5836,7 +5902,7 @@ const server = http.createServer(async (req, res) => {
         if (toolStepSeq.size > 512) toolStepSeq.clear();       // 防止会话 key 无限增长
         const skip = TOOL_THINK_POLICY === 'off' || step % TOOL_THINK_EVERY === 0;
         if (skip) {
-          if (thinking) console.log(`[tool-step] 第 ${step} 个工具步 → 跳过思考（策略 ${TOOL_THINK_POLICY}）`);
+          if (thinking) log(`[tool-step] 第 ${step} 个工具步 → 跳过思考（策略 ${TOOL_THINK_POLICY}）`);
           thinking = false;
         }
       }
@@ -5854,7 +5920,7 @@ const server = http.createServer(async (req, res) => {
       dlog('thinking', thinking, 'effort', JSON.stringify(body.reasoning_effort ?? null));
       // 客户端是否真的传了思考开关，是「ChatBox 关了思考却还在思考」这类问题的唯一判据。
       // 常开一行：effort 缺省时把 body 的键名打出来（只打键名，不打内容）。
-      console.log('[chat] model=' + (body.model || '(default)') +
+      log('[chat] model=' + (body.model || '(default)') +
         ' t+' + (Date.now() - REQ_T0) + 'ms' +
         ' effort=' + JSON.stringify(body.reasoning_effort ?? null) +
         ' flag=' + JSON.stringify(thinkFlag ?? null) + ' thinking=' + thinking +
@@ -5872,14 +5938,14 @@ const server = http.createServer(async (req, res) => {
             ' 人设在全部=' + (hitAny.join('|') || 'none') +
             ' 消息数=' + (body.messages || []).length;
         })());
-      if (CFG.debug) console.log('[body] ' + JSON.stringify({
+      if (CFG.debug) log('[body] ' + JSON.stringify({
         reasoning_effort: body.reasoning_effort,
         stream: body.stream,
         callerToolCount: body.tools?.length || 0,   // DSH 传进来的（仅参考）
         upstreamToolCount: tools.length,            // 实际发给上游的
         upstreamToolNames: tools.map((t) => (t.function || t).name),
       }));
-      if (CFG.debug) console.log('[dialogue]\n' + buildPrompt(budget) + '\n[/dialogue]');
+      if (CFG.debug) log('[dialogue]\n' + buildPrompt(budget) + '\n[/dialogue]');
 
       // 图片：先上传到云盘拿 fileId，上游才认。
       // 【2026-11-29 关键修复】只取**当前轮**的附件。客户端每轮重发全量历史，
@@ -5901,7 +5967,7 @@ const server = http.createServer(async (req, res) => {
         if (histImgs.length) {
           imgs = [histImgs[histImgs.length - 1]];
           followUpImage = true;
-          console.log('[附件] 本轮在追问历史图片 → 补最近一张（其余历史附件仍不重传）');
+          log('[附件] 本轮在追问历史图片 → 补最近一张（其余历史附件仍不重传）');
         }
       }
       if (imgs.length) {
@@ -5917,9 +5983,9 @@ const server = http.createServer(async (req, res) => {
           if (it.kind === 'file') {
             try {
               const up = await uploadBuffer(it.buf, it.name, it.mime);
-              console.log('[文件]', up.cached ? '命中上传缓存' : '已上传', it.name, it.buf.length, 'B →', up.fileId);
+              log('[文件]', up.cached ? '命中上传缓存' : '已上传', it.name, it.buf.length, 'B →', up.fileId);
               return { kind: 'doc', doc: { fileId: up.fileId, name: it.name, size: it.buf.length } };
-            } catch (e) { console.error('[文件] 上传失败:', e.message); return null; }
+            } catch (e) { logE('[文件] 上传失败:', e.message); return null; }
           }
           try {
             let up;
@@ -5938,10 +6004,10 @@ const server = http.createServer(async (req, res) => {
             } else {
               up = await uploadImage(it.url);
             }
-            console.log('[图片]', up.cached ? '命中上传缓存' : '已上传', up.name, up.size, 'B →', up.fileId);
+            log('[图片]', up.cached ? '命中上传缓存' : '已上传', up.name, up.size, 'B →', up.fileId);
             return { kind: 'image', id: up.fileId };
           } catch (e) {
-            console.error('[图片] 上传失败:', e.message);
+            logE('[图片] 上传失败:', e.message);
             return null;
           }
         };
@@ -5957,13 +6023,13 @@ const server = http.createServer(async (req, res) => {
           if (r.kind === 'image') imageFileIds.push(r.id);
           else if (r.kind === 'doc') documents.push(r.doc);
         }
-        if (!imageFileIds.length) console.log('[图片] 全部上传失败，按纯文本处理');
-        console.log('[附件] 图片=' + JSON.stringify(imageFileIds) + ' 文档=' + JSON.stringify(documents.map(d=>d.name)) + ' 来源=' + JSON.stringify(imgs.map(i => i.kind)));
+        if (!imageFileIds.length) log('[图片] 全部上传失败，按纯文本处理');
+        log('[附件] 图片=' + JSON.stringify(imageFileIds) + ' 文档=' + JSON.stringify(documents.map(d=>d.name)) + ' 来源=' + JSON.stringify(imgs.map(i => i.kind)));
       }
       if (!imgs.length && skippedAttachments > 0) {
-        console.log(`[附件] 本轮无新附件；已忽略历史附件 ${skippedAttachments} 个（不再重传，避免上游整段对话锁到识图模型）`);
+        log(`[附件] 本轮无新附件；已忽略历史附件 ${skippedAttachments} 个（不再重传，避免上游整段对话锁到识图模型）`);
       } else if (skippedAttachments > 0) {
-        console.log(`[附件] 另外忽略历史附件 ${skippedAttachments} 个`);
+        log(`[附件] 另外忽略历史附件 ${skippedAttachments} 个`);
       }
       // 【2026-11-29 性能审计 #1/#2】原来这里"带附件就无条件作废模型缓存"，导致每个带图轮次
       // 之后都要再做一次核对（P50 547ms）+ 可能的切换（P50 302ms，尾部 4.2s），全压在生成前。
@@ -5993,13 +6059,13 @@ const server = http.createServer(async (req, res) => {
               || /^id_(?:rsa|ed25519|ecdsa|dsa)$/i.test(baseName)
               || /(?:^|[\\/])(?:\.ssh|\.aws|\.gnupg|\.kube|\.docker|\.dsh|\.git)(?:[\\/]|$)/i.test(abs);
             if (sensitiveName) {
-              console.warn('[本地文件] 跳过敏感文件，不直传（提到也不传）:', abs);
+              logW('[本地文件] 跳过敏感文件，不直传（提到也不传）:', abs);
               continue;
             }
             const buf = fs.readFileSync(abs);
             const textLen = buf.toString('utf8').length;
             if (textLen > LOCAL_DOC_MAX_CHARS) {
-              console.log(`[本地文件] 跳过直传（${textLen} 字 > 上限 ${LOCAL_DOC_MAX_CHARS}），交给工具分页读:`, abs);
+              log(`[本地文件] 跳过直传（${textLen} 字 > 上限 ${LOCAL_DOC_MAX_CHARS}），交给工具分页读:`, abs);
               continue;
             }
             // 【2026-11-29 实测】上游只把 md/txt 这类当"文档"，把 .mjs/.js/.py 直接当文档附件
@@ -6013,10 +6079,10 @@ const server = http.createServer(async (req, res) => {
             const up = await uploadBuffer(buf, name, mimeOfName(name));
             documents.push({ fileId: up.fileId, name, size: buf.length });
             localAttached.push(name);
-            console.log('[本地文件] 直传', abs, buf.length, 'B →', up.fileId, up.cached ? '(缓存)' : '');
-          } catch (e) { console.warn('[本地文件] 直传失败', cand, e.message); }
+            log('[本地文件] 直传', abs, buf.length, 'B →', up.fileId, up.cached ? '(缓存)' : '');
+          } catch (e) { logW('[本地文件] 直传失败', cand, e.message); }
         }
-        if (localAttached.length) console.log('[本地文件] 本轮直传:', JSON.stringify(localAttached), '→ 模型可一次读全文，无需分页');
+        if (localAttached.length) log('[本地文件] 本轮直传:', JSON.stringify(localAttached), '→ 模型可一次读全文，无需分页');
       }
 
       // 开流 + 超长自动降级：openUpstream 会在**尚未向客户端写任何字节**时预读首帧，
@@ -6042,7 +6108,7 @@ const server = http.createServer(async (req, res) => {
             currentTaskPreview: (process.env.DEBUG_DIALOGUE_FULL === '1' ? cleanUserNoise(text).slice(0, 120) : undefined),
             ...(full ? { lastUserPreview: text.slice(0, 200) } : {}),
           }) + '\n');
-        } catch (e) { console.warn('[dump] 写转储失败:', e.message); }
+        } catch (e) { logW('[dump] 写转储失败:', e.message); }
       }
       // 会话历史超阈值 → 归档成 md 附件（顶部摘要保证深处信息可检索）
       let archived = false;
@@ -6061,7 +6127,7 @@ const server = http.createServer(async (req, res) => {
               }
             }
           }
-        } catch (e) { console.warn('[archive] 异常（忽略）:', e.message); }
+        } catch (e) { logW('[archive] 异常（忽略）:', e.message); }
       }
       // 归档生效时只保留很短的内联历史（细节都在附件里），避免附件+长提示词把上游压垮
       const inlineBudget = archived ? Math.min(budget, ARCHIVE_INLINE) : budget;
@@ -6074,7 +6140,7 @@ const server = http.createServer(async (req, res) => {
           // 【2026-12-12 体积指标】prompt 是上游延迟与超长风险的直接来源：
           // dlg=正文/工具清单总长，sys=角色层，tools=工具个数。一行即可看出钱花在哪。
           if (process.env.PROMPT_LOG !== '0') {
-            console.log(`[prompt] dlg=${p0.length} sys=${(sink2 && sink2.systemPrompt || '').length} budget=${bb} tools=${tools.length}`);
+            log(`[prompt] dlg=${p0.length} sys=${(sink2 && sink2.systemPrompt || '').length} budget=${bb} tools=${tools.length}`);
           }
           if (personaForLayer) {
             const cur = (sink2 && sink2.systemPrompt) || '';
@@ -6159,7 +6225,7 @@ const server = http.createServer(async (req, res) => {
           currentUpstreamModel = '';
           currentUpstreamThinking = null;
           lastModelVerifyAt = 0;
-          console.log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
+          log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
         }
         dlog('非流式汇总 out 长度:', out.length, 'err:', err || '(无)');
         // 【回补 v1.4.0 #3】上游报错且一个字都没产出：按错误返回（502 / 超时 504），
@@ -6167,7 +6233,7 @@ const server = http.createServer(async (req, res) => {
         // machineTask 也走这里，顺带修掉「会话标题被写成 [上游错误] …」的脏数据。
         if (err && !out) {
           const timedOut = isTimeoutError({ name: '', message: err });
-          console.warn('[nonstream] 上游报错且无正文 →', timedOut ? 504 : 502, err);
+          logW('[nonstream] 上游报错且无正文 →', timedOut ? 504 : 502, err);
           return bad(res, timedOut ? 504 : 502, `上游错误：${err}`, 'upstream_error',
             timedOut ? 'upstream_timeout' : 'upstream_error');
         }
@@ -6182,7 +6248,7 @@ const server = http.createServer(async (req, res) => {
             return true;
           });
           if (blocked.length) {
-            console.warn('[repeat] 拦下重复调用:', blocked.join('、'), '（上限 ' + REPEAT_CALL_LIMIT + ' 次）');
+            logW('[repeat] 拦下重复调用:', blocked.join('、'), '（上限 ' + REPEAT_CALL_LIMIT + ' 次）');
             if (!resolved.calls.length) {
               resolved.text = (resolved.text ? resolved.text + '\n\n' : '')
                 + `（已拦下重复调用：${blocked.join('、')}。同一文件或命令重复执行不会得到新信息，请基于已返回的内容继续。）`;
@@ -6198,7 +6264,7 @@ const server = http.createServer(async (req, res) => {
             return true;
           });
           if (blocked.length) {
-            console.warn('[repeat] 拦下重复调用:', blocked.join('、'), '（上限 ' + REPEAT_CALL_LIMIT + ' 次）');
+            logW('[repeat] 拦下重复调用:', blocked.join('、'), '（上限 ' + REPEAT_CALL_LIMIT + ' 次）');
             if (!resolved.calls.length) {
               resolved.text = (resolved.text ? resolved.text + '\n\n' : '')
                 + `（已拦下重复调用：${blocked.join('、')}。同一文件或命令重复执行不会得到新信息，请基于已返回的内容继续；确需更多内容请读不同区段并说明理由。）`;
@@ -6233,7 +6299,7 @@ const server = http.createServer(async (req, res) => {
           model,
           choices: [{ index: 0, message: { role: 'assistant', content: machineTask ? (() => {
             const cleaned = cleanMachineOutput(out);
-            if (CFG.debug) console.log('[machine-raw]', JSON.stringify(out.slice(0, 120)), '→ cleaned:', JSON.stringify(cleaned));
+            if (CFG.debug) log('[machine-raw]', JSON.stringify(out.slice(0, 120)), '→ cleaned:', JSON.stringify(cleaned));
             return cleaned || '新对话';
           })() : out, ...(reasoningAll ? { reasoning_content: scrubSelfCheck(scrubBrand(reasoningAll)) } : {}) }, finish_reason: 'stop' }],
           usage: usagePayload(estimateTokens((upRes.prompt || '') + (upRes.systemPrompt || '')), estimateTokens(out || ''), reasoningAll || ''),
@@ -6271,7 +6337,7 @@ const server = http.createServer(async (req, res) => {
         frameCount++;
         return send({ id, object: 'chat.completion.chunk', created, model, choices: [{ index: 0, delta: d, finish_reason: f }] });
       };
-      res.on('finish', () => console.log(
+      res.on('finish', () => log(
         // 【2026-12-11 诊断补盲】total 只从"流开始"算，前面「收到请求 → 拿到上游首包」这段是盲区：
         // 实测客户端 65s、日志 total=385ms，看日志会误判成传输问题，其实全耗在 pre 段。
         // pre= 上游响应头等待 + 上下文构建；reqTotal= 从收到请求到写完响应的真实总耗时。
@@ -6611,11 +6677,11 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
             }
             const end = closeIndexOf(bodyHold);
             if (end < 0) {
-              if (process.env.TOOL_TRACE === '1') console.log('[trace] unclosed hold=' + bodyHold.length);
+              if (process.env.TOOL_TRACE === '1') log('[trace] unclosed hold=' + bodyHold.length);
               if (bodyHold.length <= BODY_HOLD_MAX) return;
               // 兜底：长时间不闭合。这里**绝不能**再转义后发出去——12KB 的标记原文
               // 就是正文明文泄露（压测 p07 的形态）。按调用丢弃，只在日志留长度。
-              console.warn('[stream] 长时间未闭合的工具块已丢弃（' + bodyHold.length + ' 字符）');
+              logW('[stream] 长时间未闭合的工具块已丢弃（' + bodyHold.length + ' 字符）');
               bodyHold = '';
               // 【2026-12-06 修 p09 尾部残留】只清空 bodyHold 不够：同一块的**剩余部分**
               // 随后还会流进来，没有标记开头，会被当普通正文 emit（实测 13816 字符的未闭合
@@ -6626,7 +6692,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
             }
             const head0 = bodyHold.slice(0, end);
             const rest = bodyHold.slice(end);
-            if (process.env.TOOL_TRACE === '1') console.log('[trace] closed len=' + head0.length
+            if (process.env.TOOL_TRACE === '1') log('[trace] closed len=' + head0.length
               + ' quoted=' + bodyQuoted + ' declaredCall=' + isDeclaredCall(head0)
               + ' looksDeclared=' + looksLikeDeclaredCallBlock(head0));
             bodyHold = '';
@@ -6643,18 +6709,18 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
               // 规则：引用态 + 能解析成已声明调用 + 体积超阈值 → 按真实调用处理（不显示）。
               const hugeQuoted = head0.length > QUOTED_CALL_MAX && isDeclaredCall(head0);
               if (hugeQuoted) {
-                console.warn('[stream] 引用态下的超长工具块按真实调用处理（'
+                logW('[stream] 引用态下的超长工具块按真实调用处理（'
                   + head0.length + ' 字符），不显示为正文');
               } else {
                 if (!onlyClosingResidue(head0)) {
                   const asText = escapeMarks(head0);
                   if (asText) emit(asText);
                 } else {
-                  console.warn('[stream] 丢弃纯闭合标记残片（引用态）：' + JSON.stringify(head0.slice(0, 40)));
+                  logW('[stream] 丢弃纯闭合标记残片（引用态）：' + JSON.stringify(head0.slice(0, 40)));
                 }
               }
             } else if (isDeclaredCall(head0)) {
-              console.log('[stream] 正文内的工具标记已移除（只走 tool_calls 帧，模型把它写在了正文中间）');
+              log('[stream] 正文内的工具标记已移除（只走 tool_calls 帧，模型把它写在了正文中间）');
             } else {
               // 解析不出来（工具名未声明 / 参数整体损坏）：**绝不把原文当正文吐出去**。
               // 实测模型写坏 JSON 转义时，4KB 的脚本原文会整段糊在聊天里（会话 9e056e28），
@@ -6667,7 +6733,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
               // 现在**静默丢弃**，只在日志留原文片段（前 400 字）供定位解析器缺口；
               // 只有整轮一个调用都没解析出来时，才由收尾的降级逻辑给用户一句可读说明。
               const nm = (/<tool_call[^>]*>\s*\{\s*"name"\s*:\s*"([^"]{1,48})"/i.exec(head0) || [])[1] || '';
-              console.warn('[stream] 工具标记段解析失败，已静默移除 name=' + (nm || '?') + ' '
+              logW('[stream] 工具标记段解析失败，已静默移除 name=' + (nm || '?') + ' '
                 + head0.length + ' 字符｜原文前 400 字: ' + JSON.stringify(head0.slice(0, 400)));
               // 【2026-12-05】小段（未声明工具名 / 带属性写法）按文本显示：
               // 这是仓库 toolmark 测试的期望（BAD_NAME / ATTR），也是用户视角更合理的——
@@ -6678,12 +6744,12 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
                 // 只剩一个空壳开标签（`<call>`/`<tool_call>`）也算残片，整段丢弃。
                 const inner = cleaned.replace(/^<\s*(?:tool_call|call)\b[^>]*>/i, '').trim();
                 if (!inner) {
-                  console.warn('[stream] 丢弃空壳标记残片：' + JSON.stringify(head0.slice(0, 40)));
+                  logW('[stream] 丢弃空壳标记残片：' + JSON.stringify(head0.slice(0, 40)));
                 } else if (!onlyClosingResidue(cleaned)) {
                   const asText = escapeMarks(cleaned);
                   if (asText) emit(asText);
                 } else {
-                  console.warn('[stream] 丢弃纯闭合标记残片：' + JSON.stringify(head0.slice(0, 40)));
+                  logW('[stream] 丢弃纯闭合标记残片：' + JSON.stringify(head0.slice(0, 40)));
                 }
               }
             }
@@ -6707,7 +6773,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
             return;
           }
           if (hit > 0) emit(seg.slice(0, hit));
-          if (process.env.TOOL_TRACE === '1') console.log('[trace] marker hit prefix=' + hit + ' totalLen=' + fullText.length);
+          if (process.env.TOOL_TRACE === '1') log('[trace] marker hit prefix=' + hit + ' totalLen=' + fullText.length);
           bodyHold = seg.slice(hit);
           // 用"标记之前的文本"推算出它所在位置的代码状态（codeStateAt 是纯函数，不改全局状态）
           {
@@ -6744,7 +6810,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
           // 否则几 KB 的调用原文会被逐帧转义后原样漏进正文。
           for (const mk of TOOL_MARKS) delta = delta.split(mk).join(mk.replace('<', '<\u200b'));
         } else if (inQuote) {
-          if (CFG.debug) console.log('[stream] 引用态下的大段内容不做就地转义（' + d.length + ' 字符），交由 handleBody 判定');
+          if (CFG.debug) log('[stream] 引用态下的大段内容不做就地转义（' + d.length + ' 字符），交由 handleBody 判定');
         } else {
           // 【2026-12-05】模型偶尔把换行写成 HTML 标签（`</br>`/`<br>`/`<br/>`）。
           // 必须在这里、`fullText += delta` **之前**替换：只改显示层（emitRaw）会让
@@ -6756,7 +6822,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
         fullText += delta;
         if (loopGuard.feed(d)) {
           loopTripped = true;
-          console.warn(`[loop-guard] 检测到模型退化循环（已输出 ${fullText.length} 字符，规则=${loopGuard.reason || 'unknown'}），停止转发｜尾部 120 字: ` + JSON.stringify(fullText.slice(-120)));
+          logW(`[loop-guard] 检测到模型退化循环（已输出 ${fullText.length} 字符，规则=${loopGuard.reason || 'unknown'}），停止转发｜尾部 120 字: ` + JSON.stringify(fullText.slice(-120)));
           return;
         }
         if (!tools.length) {
@@ -6806,7 +6872,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
               const held = fabricBuf; fabricBuf = '';
               if (looksLikeFabricatedContent(held)) {
                 fabricated = true;
-                console.warn('[tool] 时间闸放行前判定为编造，已丢弃:' + JSON.stringify(held.slice(0, 80)));
+                logW('[tool] 时间闸放行前判定为编造，已丢弃:' + JSON.stringify(held.slice(0, 80)));
                 return;
               }
               handleBody(held, preCode);
@@ -6821,7 +6887,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
           if (sig) {
             // 判定为编造：整段丢弃，且后续正文一并不转发（它会继续描述假内容）
             fabricated = true;
-            console.warn('[tool] 丢弃模型编造的文件内容（流式前置拦截，已发 0 字）:'
+            logW('[tool] 丢弃模型编造的文件内容（流式前置拦截，已发 0 字）:'
               + JSON.stringify(fabricBuf.slice(0, 80)));
             fabricBuf = '';
             return;
@@ -6908,7 +6974,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
         if (buf && !upstreamTerminal) eatLine(buf);
         if (upstreamTerminal) {
           try { await rd.cancel(); } catch {}     // 主动断掉上游连接，别等它自己关
-          if (CFG.debug) console.log('[stream] 收到上游终止帧 → 主动断开，不等上游关连接');
+          if (CFG.debug) log('[stream] 收到上游终止帧 → 主动断开，不等上游关连接');
         }
       };
 
@@ -6930,7 +6996,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
           currentUpstreamModel = '';
           currentUpstreamThinking = null;
           lastModelVerifyAt = 0;
-          console.log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
+          log('[switch] 真实模型与请求不一致（' + realModelSeen + ' ≠ ' + model + '）→ 已作废缓存，下一轮重切');
         }
       } catch (e) {
         // 【审计 R5】原来把 `[proxy error]` 写进正文、再照常发 finish_reason:stop，
@@ -6940,7 +7006,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
       }
       if (streamError) {
         const code = /timeout|aborted|abort/i.test(String(streamError.message || '')) ? 'upstream_timeout' : 'upstream_stream_error';
-        console.warn('[stream] 上游中断：', streamError.message, '→ 返回结构化错误帧');
+        logW('[stream] 上游中断：', streamError.message, '→ 返回结构化错误帧');
         try {
           send({ id, object: 'chat.completion.chunk', created, model,
             error: { message: '上游中断：' + streamError.message, type: 'upstream_error', code } });
@@ -6958,19 +7024,19 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
       if (leadHold) {
         const t = leadHold.trim();
         if (t && !/^[<｜|]/.test(t)) { if (!emitted) emit(leadHold); }
-        else if (t) console.warn('[stream] 丢弃开头标记残片：' + JSON.stringify(t.slice(0, 24)));
+        else if (t) logW('[stream] 丢弃开头标记残片：' + JSON.stringify(t.slice(0, 24)));
         leadHold = '';
       }
       if (bodyHold || tailHold) {
-        if (process.env.TOOL_TRACE === '1') console.log('[trace] end-drop hold=' + (bodyHold + tailHold).length + ' emitted=' + emitted.length);
-        console.warn('[stream] 未闭合的工具标记段被丢弃（' + (bodyHold + tailHold).length + ' 字符）');
+        if (process.env.TOOL_TRACE === '1') log('[trace] end-drop hold=' + (bodyHold + tailHold).length + ' emitted=' + emitted.length);
+        logW('[stream] 未闭合的工具标记段被丢弃（' + (bodyHold + tailHold).length + ' 字符）');
         bodyHold = '';
         tailHold = '';
       }
       // 收尾：正文已边流边发，这里只处理工具调用与尾巴
       if (fullText) {
         if (tools.length && !machineTask && !loopTripped && !greetingQuestion) {
-          if (process.env.ABILITY_TRACE === '1') console.log('[toolsbranch] fullText=' + fullText.length + ' loopTripped=' + loopTripped + ' ability=' + abilityQuestion);
+          if (process.env.ABILITY_TRACE === '1') log('[toolsbranch] fullText=' + fullText.length + ' loopTripped=' + loopTripped + ' ability=' + abilityQuestion);
           const resolved = await resolveToolTurn(fullText, { messages, tools, callerToolNames, model, thinking, webSearch, budget, tries, identity,
             notice: text => { if (text) chunk({ content: text }); } });
           if (identityQuestion) resolved.text = normalizeIdentityAnswer(resolved.text, model);
@@ -7011,14 +7077,14 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
             // 这里若照常补发就会把整段假内容送给客户端（实测 119 字假 ini 内容）。
             const fabricOnly = fabricated && !emitted && looksLikeFabricatedContent(resolved.text);
             if (fabricOnly) {
-              console.warn('[tool] 收尾补发跳过（正文为编造的文件内容）');
+              logW('[tool] 收尾补发跳过（正文为编造的文件内容）');
             } else if (!emitted) rest = base;
             else if (base.startsWith(emitted)) rest = base.slice(emitted.length);
             else if (!sameRound(base, emitted) && !sharesLongRun(base, emitted)) {
               rest = '\n\n' + base;   // 纠错/降级后的新答案，整段补发
             }
             if (rest && looksLikeMarkupOnly(rest)) {
-              console.warn('[stream] 丢弃收尾的标记残片：' + JSON.stringify(rest.trim().slice(0, 24)));
+              logW('[stream] 丢弃收尾的标记残片：' + JSON.stringify(rest.trim().slice(0, 24)));
               rest = '';
             }
           }
@@ -7041,7 +7107,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
           // 仅在**确实解析出工具调用**时清洗；否则这段就是正常回答（可能本身就是 JSON），
           // 不能误伤（实测问「只输出 {"a":1}」会被清成空）。
           const restClean = (resolved.calls.length || hasToolMarkup(rest)) ? cutToolNoise(rest) : rest;
-          if (process.env.TOOL_TRACE === '1') console.log('[trace] resolved calls=' + resolved.calls.length
+          if (process.env.TOOL_TRACE === '1') log('[trace] resolved calls=' + resolved.calls.length
             + ' resolvedText=' + String(resolved.text || '').length + ' emitted=' + emitted.length
             + ' rest=' + rest.length + ' restClean=' + restClean.length);
           // 【P0】有 tools 但**没有调用**时，这里绝不能提前 return：
@@ -7073,7 +7139,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
           // 但这里 emitted='' 时 `visible.startsWith('')` 恒真，会把整段假内容补发出去。
           // 所以必须显式跳过 fabricated 的情况。
           const fabricLeak = fabricated && !emitted;
-          if (fabricLeak) console.warn('[tool] 收尾补发跳过（正文为编造内容，已在流式侧丢弃）');
+          if (fabricLeak) logW('[tool] 收尾补发跳过（正文为编造内容，已在流式侧丢弃）');
           if (!toolMode && !fabricLeak && visible !== emitted) {
             // 极少数情况：正文里混入了非标准标记，按剥离后的版本纠正
             const rest = visible.startsWith(emitted) ? visible.slice(emitted.length) : '';
@@ -7147,7 +7213,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
       // 正文非空时则把错误整个静默丢弃（客户端根本不知道这一轮其实是断的）。
       if (err) {
         const timedOut = isTimeoutError({ name: '', message: err });
-        console.warn('[stream] 上游业务错误 → 结构化错误帧:', err);
+        logW('[stream] 上游业务错误 → 结构化错误帧:', err);
         if (!fullText) {
           try { chunk({ content: `[上游错误] ${err}` }); } catch {}
         }
@@ -7167,7 +7233,7 @@ const FABRIC_HOLD_MS = Math.max(0, Number(process.env.FABRIC_HOLD_MS || 350));
 
     return bad(res, 404, `not found: ${p}`);
   } catch (e) {
-    console.error('[error]', e);
+    logE('[error]', e);
     if (res.headersSent) {
       try { res.end(); } catch {}
     } else if (isNetworkError(e)) {
@@ -7302,11 +7368,11 @@ ensureUserId().catch(() => {});
 // 【2026-11-29 审计 R6】任何漏网异常都不该让进程"半死不活"：
 // 记录后退出，由 start.sh 重新拉起（比带着坏状态继续服务安全）。
 process.on('uncaughtException', (e) => {
-  console.error('[fatal] uncaughtException:', e && (e.stack || e.message || e));
+  logE('[fatal] uncaughtException:', e && (e.stack || e.message || e));
   setTimeout(() => process.exit(1), 50);
 });
 process.on('unhandledRejection', (e) => {
-  console.error('[fatal] unhandledRejection:', e && (e.stack || e.message || e));
+  logE('[fatal] unhandledRejection:', e && (e.stack || e.message || e));
   setTimeout(() => process.exit(1), 50);
 });
 
@@ -7314,7 +7380,7 @@ let shuttingDown = false;
 function gracefulShutdown(sig) {
   if (shuttingDown) return;
   shuttingDown = true;
-  console.log(`[shutdown] 收到 ${sig}，正在刷盘并关闭服务…`);
+  log(`[shutdown] 收到 ${sig}，正在刷盘并关闭服务…`);
   flushSessionsSync();
   const forceExit = setTimeout(() => process.exit(0), 2000);
   if (forceExit.unref) forceExit.unref();
@@ -7328,7 +7394,7 @@ process.on('SIGINT', () => gracefulShutdown('SIGINT'));
 process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
 
 server.on('error', (e) => {
-  console.error('[fatal] server error:', e && e.message);
+  logE('[fatal] server error:', e && e.message);
   process.exit(1);
 });
 
@@ -7348,13 +7414,13 @@ server.headersTimeout = server.keepAliveTimeout + 1000;
 server.requestTimeout = Math.max(0, Number(process.env.REQUEST_TIMEOUT_MS ?? 0));
 
 server.listen(CFG.port, CFG.host, () => {
-  console.log(`mcloud-ai-proxy v2 on http://${CFG.host}:${CFG.port}`);
-  console.log(`  auth  : ${CFG.authorization ? '已配置' : '❌ 缺 account/realToken'}`);
-  console.log('  notice: 本程序仅用于本人账号的协议转换，不含绕过鉴权功能；请遵守上游服务条款（见 DISCLAIMER.md）');
-  console.log(`  userId: ${CFG.userId || '❌ 未配置'}`);
-  console.log(`  base  : ${CFG.baseUrl}`);
-  console.log(`  model : ${CFG.model}`);
-  console.log(`  openai: http://${CFG.host}:${CFG.port}/v1`);
+  log(`mcloud-ai-proxy v2 on http://${CFG.host}:${CFG.port}`);
+  log(`  auth  : ${CFG.authorization ? '已配置' : '❌ 缺 account/realToken'}`);
+  log('  notice: 本程序仅用于本人账号的协议转换，不含绕过鉴权功能；请遵守上游服务条款（见 DISCLAIMER.md）');
+  log(`  userId: ${CFG.userId || '❌ 未配置'}`);
+  log(`  base  : ${CFG.baseUrl}`);
+  log(`  model : ${CFG.model}`);
+  log(`  openai: http://${CFG.host}:${CFG.port}/v1`);
   // 【2026-12-06】启动时直接把局域网入口和 key 打出来，省得每次手动查 IP 拼地址。
   // 打印完整 key 是为了让用户直接复制进 ChatBox/Kelivo；server.log 里也会留一份，
   // 介意的话别把该日志外发（或设 SHOW_KEY=0 只打前 8 位）。
@@ -7370,18 +7436,18 @@ server.listen(CFG.port, CFG.host, () => {
   const allIfaces = CFG.host === '0.0.0.0' || CFG.host === '::';
   if (allIfaces) {
     if (lanAddrs.length) {
-      for (const ip of lanAddrs) console.log(`  LAN   : http://${ip}:${CFG.port}/v1`);
+      for (const ip of lanAddrs) log(`  LAN   : http://${ip}:${CFG.port}/v1`);
       if (CFG.apiKey) {
         const showFull = String(process.env.SHOW_KEY || '0') === '1';   // 默认掩码，显式 SHOW_KEY=1 才打全量
-        console.log(`  key   : ${showFull ? CFG.apiKey : CFG.apiKey.slice(0, 8) + '…（SHOW_KEY=0 已隐藏）'}`);
+        log(`  key   : ${showFull ? CFG.apiKey : CFG.apiKey.slice(0, 8) + '…（SHOW_KEY=0 已隐藏）'}`);
       } else {
-        console.log('  key   : (未设 apiKey —— 局域网内任何设备都能直连，建议设一个)');
+        log('  key   : (未设 apiKey —— 局域网内任何设备都能直连，建议设一个)');
       }
     } else {
-      console.log('  LAN   : (没找到局域网 IPv4 地址，可能未连 WiFi)');
+      log('  LAN   : (没找到局域网 IPv4 地址，可能未连 WiFi)');
     }
   } else {
-    console.log(`  LAN   : 仅监听 ${CFG.host}，外部访问不到（要局域网访问：HOST=0.0.0.0 bash start.sh）`);
+    log(`  LAN   : 仅监听 ${CFG.host}，外部访问不到（要局域网访问：HOST=0.0.0.0 bash start.sh）`);
   }
   // 应用中文名索引已随 open_app/list_apps 一起移除（2026-12-05）：
   // 启动不再解析 APK、不再读写 app-labels.json，启动更快且少一个后台任务。

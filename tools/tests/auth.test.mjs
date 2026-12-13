@@ -47,8 +47,10 @@ const fns = new Function(
 const { isLoopback, safeEqual } = fns;
 
 // sweepSessions 依赖外层 sessionMap / sessionSeen / SESSION_TTL_MS / console，用参数注入。
+// 【2026-12-13】server.mjs 的日志改成带时间戳与请求 id 的 log() 之后，
+// 抽出来的函数体里引用的是全局 log 而不是 console.log，所以这里也要注入 log。
 const makeSweep = new Function(
-  'sessionMap', 'sessionSeen', 'SESSION_TTL_MS', 'console',
+  'sessionMap', 'sessionSeen', 'SESSION_TTL_MS', 'console', 'log',
   `${extractFn(SRC, 'sweepSessions')}\nreturn sweepSessions;`,
 );
 
@@ -107,7 +109,8 @@ function mkSweep(ttl, entries, seen) {
   const sessionMap = new Map(entries);
   const sessionSeen = new Map(seen);
   const logs = [];
-  const sweep = makeSweep(sessionMap, sessionSeen, ttl, { log: (m) => logs.push(m), warn: () => {} });
+  const sink = { log: (m) => logs.push(m), warn: () => {} };
+  const sweep = makeSweep(sessionMap, sessionSeen, ttl, sink, (m) => logs.push(m));
   return { sweep, sessionMap, sessionSeen, logs };
 }
 t('sweepSessions 过期条目被删且返回 true', () => {
