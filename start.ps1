@@ -21,7 +21,7 @@
 #   NODE_EXE   explicit node.exe path
 #   LOG_MAX_MB rotate server.log / server.log.err above this size (default 5)
 
-param([string]$Action = "start", [string]$Tail = "")
+param([string]$Action = "start", [string]$Tail = "", [switch]$Quiet)
 
 $ErrorActionPreference = "Stop"
 $Dir     = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -44,7 +44,9 @@ if (Test-Path $PkgFile) {
 }
 
 # 每份日志都要能对上同一个实例：启动器先打一行带时间/pid/目录的头（start.log 里可见）
-Write-Host ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] start.ps1 action=" + $Action + " pid=" + $PID + " dir=" + $Dir)
+if (-not $Quiet) {
+    Write-Host ("[" + (Get-Date -Format "yyyy-MM-dd HH:mm:ss") + "] start.ps1 action=" + $Action + " pid=" + $PID + " dir=" + $Dir)
+}
 
 function Get-Health {
     # Returns parsed /health JSON, or $null. Also proves the listener is *our* service,
@@ -188,18 +190,20 @@ switch ($Action.ToLower()) {
         $h = Get-Health
         $known = if (Test-Path $PidFile) { (Get-Content $PidFile -Raw).Trim() } else { "" }
         if (-not $known) { $known = "?" }
-        if ($h) {
-            # .pid can be missing/stale (e.g. started by another tool); fall back to the
-            # actual listener so status never prints a useless "pid=?".
-            $owner = Get-PortOwner
-            Write-Host "running  http://127.0.0.1:$Port  pid=$known listener=$owner  version=$Version"
-            Write-Host ("health   models=" + (@($h.models).Count) + " model=" + $h.model + " tokenExpires=" + $h.tokenExpiresAt)
-        } else {
-            $owner = Get-PortOwner
-            if ($owner -gt 0) {
-                Write-Host "not responding on $Port, but port is held by $(Describe-Proc $owner)"
+        if (-not $Quiet) {
+            if ($h) {
+                # .pid can be missing/stale (e.g. started by another tool); fall back to the
+                # actual listener so status never prints a useless "pid=?".
+                $owner = Get-PortOwner
+                Write-Host "running  http://127.0.0.1:$Port  pid=$known listener=$owner  version=$Version"
+                Write-Host ("health   models=" + (@($h.models).Count) + " model=" + $h.model + " tokenExpires=" + $h.tokenExpiresAt)
             } else {
-                Write-Host "not running"
+                $owner = Get-PortOwner
+                if ($owner -gt 0) {
+                    Write-Host "not responding on $Port, but port is held by $(Describe-Proc $owner)"
+                } else {
+                    Write-Host "not running"
+                }
             }
         }
         # 机器可读的一行：优先读 /health 的实例身份字段（server.mjs >= 02ce111），

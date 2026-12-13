@@ -46,6 +46,13 @@ t('start.ps1 必须是 UTF-8 with BOM（否则 PS 5.1 按 ANSI 解码中文会�
   if (!hasBom(b)) throw new Error('start.ps1 缺少 UTF-8 BOM：PS 5.1 会用 ANSI 解码，中文吞花括号');
 });
 
+t('start.ps1 的 status 支持 -Quiet（只输出 STATUS 一行，供脚本解析）', () => {
+  const s = read('start.ps1').toString('utf8');
+  if (!/\[switch\]\$Quiet/.test(s)) throw new Error('缺少 -Quiet 开关');
+  if (!/if \(-not \$Quiet\)/.test(s)) throw new Error('-Quiet 没有作用到人读输出上');
+  if (!/STATUS pid=/.test(s)) throw new Error('缺少 STATUS 机器行');
+});
+
 t('start.ps1 能被 PowerShell 解析（真正的语法门）', () => {
   const p = path.join(ROOT, 'start.ps1').replace(/'/g, "''");
   const script = `$e=$null; [void][System.Management.Automation.Language.Parser]::ParseFile('${p}',[ref]$null,[ref]$e); ` +
